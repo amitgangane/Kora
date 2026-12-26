@@ -11,9 +11,11 @@ def test_open_app_empty_name():
 
 
 def test_open_app_returns_launch_requested():
-    result = open_app("notepad")
+    import platform
+    app = "notepad" if platform.system() == "Windows" else "true"
+    result = open_app(app)
     assert result["status"] == "launch_requested"
-    assert result["app"] == "notepad"
+    assert result["app"] == app
 
 
 def test_open_app_bad_name_returns_error():
