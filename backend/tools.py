@@ -1,10 +1,17 @@
 """Small, local OS integrations used by the assistant."""
 
-import os
+import re
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 import platform
+
+# Shell metacharacters that could chain or redirect commands.
+_UNSAFE_PATTERN = re.compile(r"[&|;<>`$(){}!\"\']")
+
+# Only these commands may be run through run_shell.
+SHELL_ALLOW_LIST = {"echo", "date", "whoami", "hostname", "dir", "ls", "pwd", "type", "cat"}
 
 
 def open_app(app_name: str) -> dict[str, str]:
@@ -12,10 +19,17 @@ def open_app(app_name: str) -> dict[str, str]:
     if not app_name.strip():
         raise ValueError("App name cannot be empty")
 
+    if _UNSAFE_PATTERN.search(app_name):
+        raise ValueError(f"App name contains unsafe characters: {app_name}")
+
     system = platform.system()
 
     if system == "Windows":
-        command = ["cmd", "/c", "start", "", app_name]
+        # Verify the app exists before launching via cmd.
+        resolved = shutil.which(app_name)
+        if resolved is None:
+            return {"app": app_name, "status": "error", "message": "app not found"}
+        command = ["cmd", "/c", "start", "", resolved]
 
     elif system == "Darwin":
         command = ["open", "-a", app_name]
@@ -55,13 +69,17 @@ def read_file(file_path: str, max_chars: int = 100_000) -> str:
 
 
 def run_shell(command: str) -> dict[str, str | int]:
-    """Run a command and return its output.
-
-    This is powerful by design; keep the API on localhost and add an
-    allow-list or approval flow before using it with untrusted input.
-    """
+    """Run an allowed command and return its output."""
     if not command.strip():
         raise ValueError("command cannot be empty")
+
+    base_cmd = command.split()[0]
+    if base_cmd not in SHELL_ALLOW_LIST:
+        raise ValueError(
+            f"command not allowed: {base_cmd}. "
+            f"Permitted: {', '.join(sorted(SHELL_ALLOW_LIST))}"
+        )
+
     completed = subprocess.run(
         command,
         shell=True,
@@ -75,7 +93,3 @@ def run_shell(command: str) -> dict[str, str | int]:
         "stdout": completed.stdout,
         "stderr": completed.stderr,
     }
-
-
-def _is_macos() -> bool:
-    return os.uname().sysname == "Darwin"

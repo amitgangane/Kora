@@ -1,5 +1,7 @@
 """HTTP route definitions."""
 
+import subprocess
+
 from fastapi import APIRouter, HTTPException
 
 from backend.agent import chat as agent_chat
@@ -31,7 +33,11 @@ def chat(request: ChatRequest) -> ChatResponse:
             result = run_shell(request.argument)
         else:
             raise HTTPException(status_code=400, detail=f"unknown action: {request.action}")
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError, PermissionError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(status_code=504, detail=f"command timed out: {exc.cmd}") from exc
 
     return ChatResponse(reply=f"Completed {request.action}", result=result)

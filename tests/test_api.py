@@ -1,5 +1,6 @@
 """Tests for the FastAPI endpoints — full HTTP layer, mocked LLM."""
 
+import subprocess
 from unittest.mock import patch
 
 import pytest
@@ -94,3 +95,33 @@ def test_chat_action_tool_error_returns_400():
         )
     assert response.status_code == 400
     assert "file not found" in response.json()["detail"]
+
+
+def test_chat_action_permission_error_returns_400():
+    with patch("backend.routes.read_file", side_effect=PermissionError("access denied")):
+        response = client.post(
+            "/chat",
+            json={"message": "read", "action": "read_file", "argument": "/etc/shadow"},
+        )
+    assert response.status_code == 400
+    assert "access denied" in response.json()["detail"]
+
+
+def test_chat_action_os_error_returns_400():
+    with patch("backend.routes.open_app", side_effect=OSError("Unsupported operating system")):
+        response = client.post(
+            "/chat",
+            json={"message": "open", "action": "open_app", "argument": "app"},
+        )
+    assert response.status_code == 400
+    assert "Unsupported" in response.json()["detail"]
+
+
+def test_chat_action_timeout_returns_504():
+    with patch("backend.routes.run_shell", side_effect=subprocess.TimeoutExpired("sleep 60", 30)):
+        response = client.post(
+            "/chat",
+            json={"message": "run", "action": "shell", "argument": "echo hi"},
+        )
+    assert response.status_code == 504
+    assert "timed out" in response.json()["detail"]

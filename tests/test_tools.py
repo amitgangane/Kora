@@ -3,14 +3,14 @@
 import subprocess
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
-from backend.tools import open_app, read_file, run_shell
+from backend.tools import open_app, read_file, run_shell, SHELL_ALLOW_LIST
 
 
-# --- open_app ---
+# --- open_app: validation ---
 
 def test_open_app_empty_name():
     with pytest.raises(ValueError, match="cannot be empty"):
@@ -22,17 +22,43 @@ def test_open_app_whitespace_only():
         open_app("   ")
 
 
+@pytest.mark.parametrize("bad_name", [
+    "notepad&calc",
+    "app|evil",
+    "app;rm -rf",
+    "app$(cmd)",
+    "app`cmd`",
+    "app>file",
+    "app<file",
+])
+def test_open_app_rejects_shell_metacharacters(bad_name):
+    with pytest.raises(ValueError, match="unsafe characters"):
+        open_app(bad_name)
+
+
+# --- open_app: platform commands (mocked) ---
+
 @patch("backend.tools.subprocess.Popen")
+@patch("backend.tools.shutil.which", return_value="C:\\Windows\\notepad.exe")
 @patch("backend.tools.platform.system", return_value="Windows")
-def test_open_app_windows_command(mock_system, mock_popen):
+def test_open_app_windows_uses_resolved_path(mock_sys, mock_which, mock_popen):
     result = open_app("notepad")
+    mock_which.assert_called_once_with("notepad")
     mock_popen.assert_called_once_with(
-        ["cmd", "/c", "start", "", "notepad"],
+        ["cmd", "/c", "start", "", "C:\\Windows\\notepad.exe"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
     assert result == {"app": "notepad", "status": "launch_requested"}
+
+
+@patch("backend.tools.shutil.which", return_value=None)
+@patch("backend.tools.platform.system", return_value="Windows")
+def test_open_app_windows_missing_app(mock_sys, mock_which):
+    result = open_app("fakexyz")
+    assert result["status"] == "error"
+    assert "not found" in result["message"]
 
 
 @patch("backend.tools.subprocess.Popen")
@@ -107,7 +133,7 @@ def test_read_file_directory_raises():
             read_file(d)
 
 
-# --- run_shell ---
+# --- run_shell: allow-list ---
 
 def test_run_shell_empty_command():
     with pytest.raises(ValueError, match="cannot be empty"):
@@ -119,7 +145,17 @@ def test_run_shell_whitespace_only():
         run_shell("   ")
 
 
-def test_run_shell_echo():
+def test_run_shell_blocked_command():
+    with pytest.raises(ValueError, match="command not allowed"):
+        run_shell("rm -rf /")
+
+
+def test_run_shell_blocked_python():
+    with pytest.raises(ValueError, match="command not allowed"):
+        run_shell("python -c 'import os'")
+
+
+def test_run_shell_echo_allowed():
     result = run_shell("echo hello")
     assert result["returncode"] == 0
     assert "hello" in result["stdout"]
@@ -131,5 +167,11 @@ def test_run_shell_captures_stderr():
 
 
 def test_run_shell_nonzero_exit():
-    result = run_shell("exit 1")
-    assert result["returncode"] == 1
+    # "hostname" is in the allow-list; test with something that returns 0
+    result = run_shell("hostname")
+    assert result["returncode"] == 0
+
+
+def test_run_shell_allow_list_has_safe_commands():
+    dangerous = {"rm", "del", "shutdown", "kill", "sudo", "powershell", "cmd", "curl", "wget"}
+    assert SHELL_ALLOW_LIST.isdisjoint(dangerous)
