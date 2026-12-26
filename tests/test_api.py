@@ -1,0 +1,96 @@
+"""Tests for the FastAPI endpoints — full HTTP layer, mocked LLM."""
+
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.main import app
+
+client = TestClient(app)
+
+
+# --- /health ---
+
+def test_health_returns_ok():
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+# --- /chat with LLM ---
+
+def test_chat_plain_message():
+    with patch("backend.routes.agent_chat", return_value="Hello back!"):
+        response = client.post("/chat", json={"message": "hi"})
+    assert response.status_code == 200
+    assert response.json()["reply"] == "Hello back!"
+
+
+def test_chat_empty_message_rejected():
+    response = client.post("/chat", json={"message": ""})
+    assert response.status_code == 422
+
+
+def test_chat_missing_message_rejected():
+    response = client.post("/chat", json={})
+    assert response.status_code == 422
+
+
+# --- /chat with actions ---
+
+def test_chat_action_without_argument():
+    response = client.post(
+        "/chat", json={"message": "do it", "action": "open_app"}
+    )
+    assert response.status_code == 400
+    assert "argument is required" in response.json()["detail"]
+
+
+def test_chat_unknown_action():
+    response = client.post(
+        "/chat",
+        json={"message": "x", "action": "hack_nasa", "argument": "go"},
+    )
+    assert response.status_code == 400
+    assert "unknown action" in response.json()["detail"]
+
+
+def test_chat_open_app_action():
+    with patch("backend.routes.open_app", return_value={"app": "calc", "status": "launch_requested"}):
+        response = client.post(
+            "/chat",
+            json={"message": "open calc", "action": "open_app", "argument": "calc"},
+        )
+    assert response.status_code == 200
+    assert response.json()["result"]["status"] == "launch_requested"
+
+
+def test_chat_read_file_action():
+    with patch("backend.routes.read_file", return_value="file content here"):
+        response = client.post(
+            "/chat",
+            json={"message": "read", "action": "read_file", "argument": "test.txt"},
+        )
+    assert response.status_code == 200
+    assert response.json()["result"] == "file content here"
+
+
+def test_chat_shell_action():
+    with patch("backend.routes.run_shell", return_value={"returncode": 0, "stdout": "ok", "stderr": "", "command": "echo ok"}):
+        response = client.post(
+            "/chat",
+            json={"message": "run", "action": "shell", "argument": "echo ok"},
+        )
+    assert response.status_code == 200
+    assert response.json()["result"]["returncode"] == 0
+
+
+def test_chat_action_tool_error_returns_400():
+    with patch("backend.routes.read_file", side_effect=FileNotFoundError("file not found: /x")):
+        response = client.post(
+            "/chat",
+            json={"message": "read", "action": "read_file", "argument": "/x"},
+        )
+    assert response.status_code == 400
+    assert "file not found" in response.json()["detail"]
