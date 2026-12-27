@@ -3,9 +3,11 @@
 import subprocess
 from unittest.mock import patch
 
-import pytest
+import httpx
 from fastapi.testclient import TestClient
+from openai import InternalServerError
 
+from backend.agent import LLMUnavailableError
 from backend.main import app
 
 client = TestClient(app)
@@ -40,6 +42,22 @@ def test_chat_plain_message():
         response = client.post("/chat", json={"message": "hi"}, headers=HEADERS)
     assert response.status_code == 200
     assert response.json()["reply"] == "Hello back!"
+
+
+def test_chat_llm_unavailable_returns_503():
+    with _auth(), patch("backend.routes.agent_chat", side_effect=LLMUnavailableError("no LLM provider available")):
+        response = client.post("/chat", json={"message": "hi"}, headers=HEADERS)
+    assert response.status_code == 503
+    assert "no LLM provider" in response.json()["detail"]
+
+
+def test_chat_llm_provider_error_returns_502():
+    request = httpx.Request("POST", "http://test/v1/chat/completions")
+    error = InternalServerError("boom", response=httpx.Response(500, request=request), body=None)
+    with _auth(), patch("backend.routes.agent_chat", side_effect=error):
+        response = client.post("/chat", json={"message": "hi"}, headers=HEADERS)
+    assert response.status_code == 502
+    assert "LLM provider error" in response.json()["detail"]
 
 
 def test_chat_empty_message_rejected():

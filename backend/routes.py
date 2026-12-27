@@ -3,8 +3,9 @@
 import subprocess
 
 from fastapi import APIRouter, Depends, HTTPException
+from openai import APIError
 
-from backend.agent import chat as agent_chat
+from backend.agent import LLMUnavailableError, chat as agent_chat
 from backend.auth import require_api_key
 from backend.models import ChatRequest, ChatResponse
 from backend.tools import open_app, read_file, run_shell
@@ -20,7 +21,12 @@ def health() -> dict[str, str]:
 @router.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest, _key: str = Depends(require_api_key)) -> ChatResponse:
     if not request.action:
-        return ChatResponse(reply=agent_chat(request.message))
+        try:
+            return ChatResponse(reply=agent_chat(request.message))
+        except LLMUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except APIError as exc:
+            raise HTTPException(status_code=502, detail=f"LLM provider error: {exc}") from exc
 
     if not request.argument:
         raise HTTPException(status_code=400, detail="argument is required for an action")
