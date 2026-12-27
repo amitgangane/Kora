@@ -10,6 +10,20 @@ from backend.main import app
 
 client = TestClient(app)
 
+API_KEY = "test-secret-key"
+HEADERS = {"X-API-Key": API_KEY}
+
+
+def _env(key):
+    if key == "API_KEY":
+        return API_KEY
+    return None
+
+
+def _auth():
+    """Context manager that patches auth for all API tests."""
+    return patch("backend.auth.os.getenv", side_effect=_env)
+
 
 # --- /health ---
 
@@ -22,106 +36,118 @@ def test_health_returns_ok():
 # --- /chat with LLM ---
 
 def test_chat_plain_message():
-    with patch("backend.routes.agent_chat", return_value="Hello back!"):
-        response = client.post("/chat", json={"message": "hi"})
+    with _auth(), patch("backend.routes.agent_chat", return_value="Hello back!"):
+        response = client.post("/chat", json={"message": "hi"}, headers=HEADERS)
     assert response.status_code == 200
     assert response.json()["reply"] == "Hello back!"
 
 
 def test_chat_empty_message_rejected():
-    response = client.post("/chat", json={"message": ""})
+    with _auth():
+        response = client.post("/chat", json={"message": ""}, headers=HEADERS)
     assert response.status_code == 422
 
 
 def test_chat_missing_message_rejected():
-    response = client.post("/chat", json={})
+    with _auth():
+        response = client.post("/chat", json={}, headers=HEADERS)
     assert response.status_code == 422
 
 
 # --- /chat with actions ---
 
 def test_chat_action_without_argument():
-    response = client.post(
-        "/chat", json={"message": "do it", "action": "open_app"}
-    )
+    with _auth():
+        response = client.post(
+            "/chat", json={"message": "do it", "action": "open_app"}, headers=HEADERS
+        )
     assert response.status_code == 400
     assert "argument is required" in response.json()["detail"]
 
 
 def test_chat_unknown_action():
-    response = client.post(
-        "/chat",
-        json={"message": "x", "action": "hack_nasa", "argument": "go"},
-    )
+    with _auth():
+        response = client.post(
+            "/chat",
+            json={"message": "x", "action": "hack_nasa", "argument": "go"},
+            headers=HEADERS,
+        )
     assert response.status_code == 400
     assert "unknown action" in response.json()["detail"]
 
 
 def test_chat_open_app_action():
-    with patch("backend.routes.open_app", return_value={"app": "calc", "status": "launch_requested"}):
+    with _auth(), patch("backend.routes.open_app", return_value={"app": "calc", "status": "launch_requested"}):
         response = client.post(
             "/chat",
             json={"message": "open calc", "action": "open_app", "argument": "calc"},
+            headers=HEADERS,
         )
     assert response.status_code == 200
     assert response.json()["result"]["status"] == "launch_requested"
 
 
 def test_chat_read_file_action():
-    with patch("backend.routes.read_file", return_value="file content here"):
+    with _auth(), patch("backend.routes.read_file", return_value="file content here"):
         response = client.post(
             "/chat",
             json={"message": "read", "action": "read_file", "argument": "test.txt"},
+            headers=HEADERS,
         )
     assert response.status_code == 200
     assert response.json()["result"] == "file content here"
 
 
 def test_chat_shell_action():
-    with patch("backend.routes.run_shell", return_value={"returncode": 0, "stdout": "ok", "stderr": "", "command": "echo ok"}):
+    with _auth(), patch("backend.routes.run_shell", return_value={"returncode": 0, "stdout": "ok", "stderr": "", "command": "echo ok"}):
         response = client.post(
             "/chat",
             json={"message": "run", "action": "shell", "argument": "echo ok"},
+            headers=HEADERS,
         )
     assert response.status_code == 200
     assert response.json()["result"]["returncode"] == 0
 
 
 def test_chat_action_tool_error_returns_400():
-    with patch("backend.routes.read_file", side_effect=FileNotFoundError("file not found: /x")):
+    with _auth(), patch("backend.routes.read_file", side_effect=FileNotFoundError("file not found: /x")):
         response = client.post(
             "/chat",
             json={"message": "read", "action": "read_file", "argument": "/x"},
+            headers=HEADERS,
         )
     assert response.status_code == 400
     assert "file not found" in response.json()["detail"]
 
 
 def test_chat_action_permission_error_returns_400():
-    with patch("backend.routes.read_file", side_effect=PermissionError("access denied")):
+    with _auth(), patch("backend.routes.read_file", side_effect=PermissionError("access denied")):
         response = client.post(
             "/chat",
             json={"message": "read", "action": "read_file", "argument": "/etc/shadow"},
+            headers=HEADERS,
         )
     assert response.status_code == 400
     assert "access denied" in response.json()["detail"]
 
 
 def test_chat_action_os_error_returns_400():
-    with patch("backend.routes.open_app", side_effect=OSError("Unsupported operating system")):
+    with _auth(), patch("backend.routes.open_app", side_effect=OSError("Unsupported operating system")):
         response = client.post(
             "/chat",
             json={"message": "open", "action": "open_app", "argument": "app"},
+            headers=HEADERS,
         )
     assert response.status_code == 400
     assert "Unsupported" in response.json()["detail"]
 
 
 def test_chat_action_timeout_returns_504():
-    with patch("backend.routes.run_shell", side_effect=subprocess.TimeoutExpired("sleep 60", 30)):
+    with _auth(), patch("backend.routes.run_shell", side_effect=subprocess.TimeoutExpired("sleep 60", 30)):
         response = client.post(
             "/chat",
             json={"message": "run", "action": "shell", "argument": "echo hi"},
+            headers=HEADERS,
         )
     assert response.status_code == 504
     assert "timed out" in response.json()["detail"]

@@ -2,9 +2,10 @@
 
 import subprocess
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
 from backend.agent import chat as agent_chat
+from backend.auth import require_api_key
 from backend.models import ChatRequest, ChatResponse
 from backend.tools import open_app, read_file, run_shell
 
@@ -17,7 +18,7 @@ def health() -> dict[str, str]:
 
 
 @router.post("/chat", response_model=ChatResponse)
-def chat(request: ChatRequest) -> ChatResponse:
+def chat(request: ChatRequest, _key: str = Depends(require_api_key)) -> ChatResponse:
     if not request.action:
         return ChatResponse(reply=agent_chat(request.message))
 
