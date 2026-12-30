@@ -33,6 +33,7 @@ button:disabled { opacity: .55; cursor: default; }
 .message { max-width: 85%; padding: 10px 14px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .user { align-self: flex-end; background: var(--accent); color: #fff; }
 .kora { align-self: flex-start; background: var(--panel); border: 1px solid var(--line); }
+.note { align-self: flex-start; border: 1px dashed var(--muted); max-height: 40dvh; overflow-y: auto; }
 .waiting { color: var(--muted); }
 .error { color: var(--error); }
 .choices { align-self: flex-start; display: flex; flex-wrap: wrap; gap: 8px; }

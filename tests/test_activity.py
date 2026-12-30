@@ -66,7 +66,7 @@ def test_llm_tools_are_logged():
         ("assistant", "list_files", "../..", "failed"),
         ("assistant", "open_app", "powershell", "failed"),
         ("assistant", "get_date_time", "", "done"),
-        ("assistant", "format_disk", "not json", "failed"),
+        ("assistant", "format_disk", "", "failed"),
     ]
 
 
@@ -118,3 +118,18 @@ def test_activity_endpoint(log_dir):
     assert [e["argument"] for e in response.json()] == ["ls", "pwd"]
     assert client.get("/activity").status_code == 401
     assert client.get("/activity?limit=0", headers=HEADERS).status_code == 422
+
+
+@pytest.mark.parametrize("arguments", [
+    '{"title": "T", "text": "note secret"}',
+    '{"title": "", "text": "note secret"}',
+    '{"title": "T", "text": "note secret"',
+])
+def test_note_text_is_never_logged(log_dir, arguments):
+    pending = []
+    _run_tool("create_note", arguments, pending, {})
+    for item in pending:
+        client.post(f"/approvals/{item.id}", json={"approve": True}, headers=HEADERS)
+    text = (log_dir / "activity.jsonl").read_text()
+    assert "create_note" in text
+    assert "note secret" not in text

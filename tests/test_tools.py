@@ -5,7 +5,16 @@ from unittest.mock import patch
 
 import pytest
 
-from backend.tools import SHELL_ALLOW_LIST, list_files, open_app, read_file, run_shell
+from backend import tools
+from backend.tools import (
+    SHELL_ALLOW_LIST,
+    create_note,
+    find_files,
+    list_files,
+    open_app,
+    read_file,
+    run_shell,
+)
 
 
 # --- open_app: validation ---
@@ -378,3 +387,77 @@ def test_list_files_top_folder(root, path):
 def test_list_files_outside_root_denied(root):
     with pytest.raises(PermissionError, match="outside"):
         list_files("..")
+
+
+# --- create_note ---
+
+@pytest.mark.parametrize("title, expected", [
+    ("Shopping list", "Shopping list"),
+    ("../../evil", "evil"),
+    ("C:\\Windows\\x", "C Windows x"),
+    ("/etc/passwd", "etc passwd"),
+    (".env", "env"),
+    ("what? why: a*b", "what why a b"),
+    ("con", "Note con"),
+    ("NUL.txt", "Note NUL.txt"),
+    ("two\nlines", "two lines"),
+    ("trailing. ", "trailing"),
+    ("ख़रीदारी", "ख़रीदारी"),
+])
+def test_note_title_becomes_a_safe_name(root, title, expected):
+    assert create_note(title, "x") == f"Notes/{expected}.txt"
+    assert [p.name for p in (root / "Notes").iterdir()] == [f"{expected}.txt"]
+
+
+def test_note_never_overwrites(root):
+    paths = [create_note("a", f"text {i}") for i in range(3)]
+    assert paths == ["Notes/a.txt", "Notes/a (2).txt", "Notes/a (3).txt"]
+    assert (root / "Notes" / "a.txt").read_text() == "text 0\n"
+
+
+@pytest.mark.parametrize("title, text", [
+    ("", "x"), ("...", "x"), ("a", ""), ("a", "  "), ("a", "x" * (tools.MAX_NOTE_CHARS + 1)),
+])
+def test_bad_note_refused(root, title, text):
+    with pytest.raises(ValueError):
+        create_note(title, text)
+    assert not (root / "Notes").exists()
+
+
+def test_note_keeps_any_language(root):
+    create_note("a", "नमस्ते ☕")
+    assert (root / "Notes" / "a.txt").read_text(encoding="utf-8") == "नमस्ते ☕\n"
+
+
+# --- find_files ---
+
+@pytest.fixture
+def tree(root):
+    for path in ("Budget 2026.csv", "Work/old budget.xlsx", "Work/plan.pdf",
+                 ".env", ".git/budget", ".hidden/budget.txt"):
+        (root / path).parent.mkdir(exist_ok=True)
+        (root / path).write_text("")
+    return root
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("budget", ["Budget 2026.csv", "Work/old budget.xlsx"]),
+    ("2026 BUDGET", ["Budget 2026.csv"]),
+    ("*.pdf", ["Work/plan.pdf"]),
+    ("env", []),
+    ("../", []),
+])
+def test_find_files(tree, name, expected):
+    assert find_files(name) == (expected, True)
+
+
+def test_find_files_needs_a_name(root):
+    with pytest.raises(ValueError):
+        find_files("  ")
+
+
+def test_find_files_is_limited(root):
+    for i in range(tools.MAX_FOUND + 5):
+        (root / f"a{i}.txt").write_text("")
+    found, complete = find_files("a")
+    assert (len(found), complete) == (tools.MAX_FOUND, False)

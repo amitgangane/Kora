@@ -94,7 +94,9 @@ function showError(error) {
 }
 
 function addChoices(approval) {
+  const isNote = approval.action === "create_note";
   const name = appName(approval.argument);
+  if (isNote) add("note", approval.content);
   const row = document.createElement("div");
   row.className = "choices";
   const choose = (label, approve) => {
@@ -107,8 +109,9 @@ function addChoices(approval) {
       add("user", label);
       try {
         const id = encodeURIComponent(approval.id);
-        await request(`/approvals/${id}`, { approve });
-        add("kora", approve ? `Opening ${name}.` : `OK, I won't open ${name}.`);
+        const { reply } = await (await request(`/approvals/${id}`, { approve })).json();
+        const appReply = approve ? `Opening ${name}.` : `OK, I won't open ${name}.`;
+        add("kora", isNote ? reply : appReply);
       } catch (error) {
         showError(error);
       }
@@ -116,7 +119,7 @@ function addChoices(approval) {
     });
     row.append(button);
   };
-  choose(`Yes, open ${name}`, true);
+  choose(isNote ? "Yes, save it" : `Yes, open ${name}`, true);
   choose("No", false);
   messages.append(row);
   messages.scrollTop = messages.scrollHeight;
@@ -195,6 +198,8 @@ function describe({ action, argument }) {
   if (action === "list_files") {
     return [".", "/", ""].includes(argument) ? "List your files" : `List files in ${argument}`;
   }
+  if (action === "find_files") return `Find “${argument}”`;
+  if (action === "create_note") return `Save note ${argument}`;
   if (action === "get_date_time") return "Check the date and time";
   if (action === "read_file") return `Read ${argument}`;
   if (action === "shell") return `Run “${argument}”`;

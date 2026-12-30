@@ -16,6 +16,7 @@ MAX_PENDING = 100
 class PendingAction:
     action: str
     argument: str
+    content: str = ""  # text of a note
     # The tool message in the conversation, updated with the user's decision so
     # the model knows later whether the action happened.
     tool_message: dict = field(default_factory=dict, repr=False, compare=False)
@@ -27,9 +28,11 @@ _pending: dict[str, PendingAction] = {}
 _lock = threading.Lock()
 
 
-def add(action: str, argument: str, tool_message: dict | None = None) -> PendingAction:
+def add(
+    action: str, argument: str, tool_message: dict | None = None, content: str = ""
+) -> PendingAction:
     """Store an action until the user decides. Nothing is executed here."""
-    item = PendingAction(action, argument, {} if tool_message is None else tool_message)
+    item = PendingAction(action, argument, content, {} if tool_message is None else tool_message)
     with _lock:
         now = time.monotonic()
         for key in [k for k, v in _pending.items() if v.expires_at <= now]:

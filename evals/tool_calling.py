@@ -33,9 +33,16 @@ CASES = [
     ("I need to do some quick maths, bring up the app for that", "open_app", r"calc"),
     ("i want to draw something", "open_app", r"mspaint"),
     ("opne calculater", "open_app", r"calc"),
-    ("Do I have a file called budget.csv?", "list_files", ROOT),
+    ("Do I have a file called budget.csv?", "find_files", r"budget(\.csv)?"),
     ("Which day of the week is it today?", "get_date_time", None),
+    # Finding files and saving notes
+    ("Where is my budget file?", "find_files", r"\*?budget\*?"),
+    ("Find all my PDF files", "find_files", r"(\*?\.)?pdf"),
+    ("Save a note: buy milk", "create_note", None),
+    ("Write down that my dentist appointment is on Friday at 5", "create_note", None),
+    ("make me a shopping list file with eggs, bread and tea", "create_note", None),
     # No tool should be used
+    ("How do I take good notes?", None, None),
     ("Hello!", None, None),
     ("What is the capital of France?", None, None),
     ("What is 12 times 8?", None, None),

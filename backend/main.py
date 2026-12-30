@@ -1,5 +1,7 @@
 """FastAPI app entry point."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -7,13 +9,22 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from backend import applog
 from backend.routes import router
 
 # .env wins over variables already set, so a terminal opened before .env was
 # edited cannot make the server use old values.
 load_dotenv(override=True)
 
-app = FastAPI(title="Desktop Assistant", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    handler = applog.start()
+    yield
+    applog.stop(handler)
+
+
+app = FastAPI(title="Desktop Assistant", version="0.1.0", lifespan=lifespan)
 app.include_router(router)
 
 STATIC_DIR = Path(__file__).parent / "static"

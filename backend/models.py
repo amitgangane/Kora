@@ -22,6 +22,7 @@ class Approval(BaseModel):
     id: str
     action: str
     argument: str
+    content: str = ""  # text of the note, for create_note
 
 
 class ApprovalDecision(BaseModel):

@@ -29,9 +29,10 @@ from openai import (
 )
 
 from backend import activity, approvals
+from backend.applog import log
 from backend.approvals import PendingAction
 from backend.memory import Turn
-from backend.tools import allowed_apps, check_app, list_files
+from backend.tools import allowed_apps, check_app, check_note, find_files, list_files
 
 DEFAULT_TIMEOUT_SECONDS = 120.0
 CONNECT_TIMEOUT_SECONDS = 5.0
@@ -39,8 +40,8 @@ CONNECT_TIMEOUT_SECONDS = 5.0
 SYSTEM_PROMPT = "You are Kora, a desktop assistant on the user's own computer."
 TOOLS_PROMPT = (
     " Use a tool only when the request needs one of them. Otherwise answer directly."
-    " If no tool can do what is asked, say so. Never claim an app was opened:"
-    " the user has to approve it first."
+    " If no tool can do what is asked, say so. Never claim an app was opened"
+    " or a note was saved: the user has to approve it first."
     " Earlier tool results may be out of date, so call the tool again when asked again."
 )
 NO_TOOLS_PROMPT = (
@@ -53,7 +54,13 @@ MAX_ROUNDS = 3
 # Local models have a small context window, so long listings are cut.
 MAX_TOOL_CHARS = 2000
 
+# The argument that goes in the activity log. Note text must stay out of it.
+LOGGED_ARGUMENT = {
+    "open_app": "app_name", "list_files": "path", "find_files": "name", "create_note": "title",
+}
+
 TOOL_STATUS = {
+    "find_files": "Searching your files…",
     "list_files": "Looking at your files…",
     "get_date_time": "Checking the time…",
 }
@@ -171,7 +178,7 @@ def get_client(provider: Provider) -> OpenAI:
     )
 
 
-def _tool(name: str, description: str, **params: str) -> dict:
+def _tool(name: str, description: str, /, **params: str) -> dict:
     return {
         "type": "function",
         "function": {
@@ -193,6 +200,11 @@ def tool_definitions() -> list[dict]:
               app_name=f"Executable name, one of: {', '.join(sorted(allowed_apps()))}"),
         _tool("list_files", "List the files in a folder.",
               path="Folder relative to the files folder. Use . for the folder itself"),
+        _tool("find_files", "Find files by name, in all folders.",
+              name="Part of the file name, or a pattern such as *.pdf"),
+        _tool("create_note", "Save a new note as a text file.",
+              title="Short title, used as the file name",
+              text="The full text of the note"),
         _tool("get_date_time", "Get the current date and time."),
     ]
 
@@ -201,19 +213,32 @@ def _run_tool(
     name: str, arguments: str, pending: list[PendingAction], tool_message: dict
 ) -> str:
     """Handle one tool call and return the text the model sees."""
-    argument = arguments
+    argument = ""
     try:
         args = json.loads(arguments or "{}")
         if not isinstance(args, dict):
             raise ValueError("arguments must be an object")
-        argument = ", ".join(str(value) for value in args.values())
+        argument = str(args.get(LOGGED_ARGUMENT.get(name, ""), ""))
         if name == "open_app":
             app = check_app(str(args.get("app_name", "")))
-            if app.lower() in {item.argument.lower() for item in pending}:
+            if app.lower() in {p.argument.lower() for p in pending if p.action == name}:
                 return "Already waiting for the user's approval."
-            pending.append(approvals.add("open_app", app, tool_message))
+            pending.append(approvals.add(name, app, tool_message))
             activity.record("assistant", name, app, "asked")
             return "Waiting for the user's approval. The app is not open yet."
+        if name == "create_note":
+            text = str(args.get("text", ""))
+            path = check_note(argument, text)
+            pending.append(approvals.add(name, path, tool_message, text))
+            activity.record("assistant", name, path, "asked")
+            return "Waiting for the user's approval. The note is not saved yet."
+        if name == "find_files":
+            found, complete = find_files(argument)
+            activity.record("assistant", name, argument, "done")
+            lines = found or ["No files found."]
+            if not complete:
+                lines = [*lines, "(search stopped early, there may be more)"]
+            return "\n".join(lines)
         if name == "list_files":
             listing = list_files(str(args.get("path", "."))) or "(empty folder)"
             if len(listing) > MAX_TOOL_CHARS:
@@ -230,7 +255,11 @@ def _run_tool(
 
 
 def _approval_question(pending: list[PendingAction]) -> str:
-    return f"Open {' and '.join(item.argument for item in pending)}?"
+    apps = [item.argument for item in pending if item.action == "open_app"]
+    notes = [item.argument for item in pending if item.action == "create_note"]
+    questions = [f"Open {' and '.join(apps)}?"] if apps else []
+    questions += [f"Save this note as {path}?" for path in notes]
+    return "\n".join(questions)
 
 
 def _past_messages(turns: list[Turn], provider: Provider, use_tools: bool) -> list[dict]:
@@ -379,6 +408,7 @@ def _answer(
                 raise
             # Unreachable server or missing model: try the next provider.
             failures.append(f"{provider.name}: {exc}")
+            log.warning("%s could not answer: %.300r", provider.name, str(exc))
             yield Event("reset")
 
     raise LLMUnavailableError("no LLM provider available (" + "; ".join(failures) + ")")

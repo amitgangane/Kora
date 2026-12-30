@@ -475,3 +475,61 @@ def test_disconnect_stops_the_model(model):
 def test_stream_needs_api_key(model):
     assert client.post("/chat/stream", json={"message": "hi"}).status_code == 401
     model.assert_not_called()
+
+
+# --- notes and file search ---
+
+NOTE = {"title": "Shopping", "text": "buy milk"}
+
+
+def _ask_note(model, note=NOTE) -> tuple[dict, str]:
+    model.side_effect = [_answer("", ("create_note", note)), _answer("ok")]
+    body = _say("save a note")
+    return body, f"/approvals/{body['approvals'][0]['id']}"
+
+
+def test_note_is_shown_and_saved_only_after_yes(model, env):
+    body, url = _ask_note(model)
+    assert body["reply"] == "Save this note as Notes/Shopping.txt?"
+    [approval] = body["approvals"]
+    assert (approval["argument"], approval["content"]) == ("Notes/Shopping.txt", "buy milk")
+    assert not (env / "Notes").exists()
+
+    reply = client.post(url, json={"approve": True}, headers=HEADERS).json()["reply"]
+    assert reply == "Saved as Notes/Shopping.txt."
+    assert (env / "Notes" / "Shopping.txt").read_text() == "buy milk\n"
+    _say("did you save it?", body["conversation_id"])
+    assert ("tool", "The user approved. The note was saved as Notes/Shopping.txt.") in _seen(model)
+
+
+def test_refused_note_is_not_saved(model, env):
+    body, url = _ask_note(model)
+    reply = client.post(url, json={"approve": False}, headers=HEADERS).json()["reply"]
+    assert reply == "OK, I didn't save the note."
+    assert not (env / "Notes").exists()
+
+
+def test_note_created_meanwhile_is_not_overwritten(model, env):
+    _, url = _ask_note(model)
+    (env / "Notes").mkdir()
+    (env / "Notes" / "Shopping.txt").write_text("mine")
+    reply = client.post(url, json={"approve": True}, headers=HEADERS).json()["reply"]
+    assert reply == "Saved as Notes/Shopping (2).txt."
+    assert (env / "Notes" / "Shopping.txt").read_text() == "mine"
+
+
+def test_app_and_note_together(model):
+    model.side_effect = [_answer("", ("open_app", {"app_name": "calc"}), ("create_note", NOTE))]
+    answer = chat("both")
+    assert answer.reply == "Open calc?\nSave this note as Notes/Shopping.txt?"
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("budget", "Work/budget.csv"), ("nothing", "No files found."),
+])
+def test_find_files_result_goes_to_model(model, env, name, expected):
+    (env / "Work").mkdir()
+    (env / "Work" / "budget.csv").write_text("")
+    model.side_effect = [_answer("", ("find_files", {"name": name})), _answer("ok")]
+    chat("where is it?")
+    assert _tool_results(model) == [expected]

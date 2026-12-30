@@ -5,11 +5,12 @@ file contents are never written here.
 """
 
 import json
-import os
 import sys
 import threading
 from datetime import datetime
 from pathlib import Path
+
+from backend.applog import folder, log
 
 MAX_BYTES = 1_000_000  # then the file becomes activity.1.jsonl, replacing the last one
 MAX_TEXT = 300
@@ -19,9 +20,7 @@ _lock = threading.Lock()
 
 def _files() -> tuple[Path, Path]:
     """The current log file and the previous one."""
-    default = Path(__file__).resolve().parent.parent / "logs"
-    folder = Path(os.environ.get("LOG_DIR") or default).expanduser()
-    return folder / "activity.jsonl", folder / "activity.1.jsonl"
+    return folder() / "activity.jsonl", folder() / "activity.1.jsonl"
 
 
 def record(source: str, action: str, argument: str, outcome: str, detail: str = "") -> None:
@@ -38,6 +37,10 @@ def record(source: str, action: str, argument: str, outcome: str, detail: str = 
         "outcome": outcome,
         "detail": detail[:MAX_TEXT],
     }
+    # %r keeps every entry on one line.
+    log.info(
+        "action %s %r: %s %r", entry["action"], entry["argument"], outcome, entry["detail"]
+    )
     current, previous = _files()
     try:
         with _lock:

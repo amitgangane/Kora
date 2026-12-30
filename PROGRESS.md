@@ -17,7 +17,7 @@ _Last updated: 2026-12-30_
 | 2. Brain | LLM picks and runs actions, conversation memory, system prompt | ✅ Done |
 | 3. Safety | Approval before powerful actions, structured logging | ✅ Done |
 | 4. Interface | Desktop or web client, streaming replies | 🟡 Web chat window and streaming done, desktop app next |
-| 5. Abilities | Write and search for files, reminders, clipboard, web search, voice | ⬜ Not started |
+| 5. Abilities | Notes, file search, reminders, clipboard, web search, voice | 🟡 Notes and file search done |
 | 6. Packaging | Installer, start with Windows, settings screen | ⬜ Not started |
 | 7. Documents | Read and analyse documents with RAG | ⬜ Planned last |
 
@@ -33,7 +33,9 @@ _Last updated: 2026-12-30_
 - [x] Add conversation memory
 - [ ] Decide whether Kora should remember things after a restart
 - [x] Add an activity log
-- [ ] Add more tools: create notes, find files, reminders, clipboard
+- [x] Add a running log for errors and slow replies
+- [x] Add tools to save notes and find files
+- [ ] Add reminders and clipboard tools
 - [ ] Turn the chat window into a desktop app
 - [ ] After all tools work locally: switch to a smarter cloud model with a real API key. Decide first which actions and data it may use, then rerun `evals/tool_calling.py` against it (the script needs a small change for that)
 
@@ -54,6 +56,9 @@ Newest first.
 - Added conversation memory and a New chat button. In a live chat, `qwen3:4b` recalled a name from seven messages earlier and knew which app had been approved and which refused. This completes stage 2.
 - Replies now stream into the chat window, with a Stop button. In one test, a reply of about 100 words started after 7.9 seconds and finished after 9.9; the first wait is the model thinking.
 - Added an activity log and an Activity button in the chat window. This completes stage 3.
+- Set `FILES_ROOT` to a separate `Documents/Kora` folder, so Kora no longer works inside its own code.
+- Added two tools: save a note (with approval) and find files by name. `qwen3:4b` chose correctly in 29 of 29 requests (one run each): median 4.5 seconds, slowest 15.7.
+- Added a running log, `logs/kora.log`, for errors, reply times, refused requests and crashes. Before this, errors were only shown in the terminal and lost when it closed.
 
 ### 2026-12-29: Security and reliability fixes
 
@@ -137,6 +142,7 @@ Newest first.
 
 | Date | Decision | Reason |
 |---|---|---|
+| 2026-12-30 | Notes can only be added, never changed or overwritten | A mistake by the model cannot destroy anything |
 | 2026-12-30 | Log actions, but never chat text or file contents | Shows what Kora did without keeping private conversations |
 | 2026-12-30 | Build and test everything with local models, then move to a smarter cloud model | Development stays free and private |
 | 2026-12-30 | Memory is short and lost on restart | The local model has little room, and nothing private is saved to disk |
