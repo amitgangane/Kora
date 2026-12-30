@@ -28,7 +28,7 @@ from openai import (
     OpenAI,
 )
 
-from backend import approvals
+from backend import activity, approvals
 from backend.approvals import PendingAction
 from backend.memory import Turn
 from backend.tools import allowed_apps, check_app, list_files
@@ -201,25 +201,31 @@ def _run_tool(
     name: str, arguments: str, pending: list[PendingAction], tool_message: dict
 ) -> str:
     """Handle one tool call and return the text the model sees."""
+    argument = arguments
     try:
         args = json.loads(arguments or "{}")
         if not isinstance(args, dict):
             raise ValueError("arguments must be an object")
+        argument = ", ".join(str(value) for value in args.values())
         if name == "open_app":
             app = check_app(str(args.get("app_name", "")))
             if app.lower() in {item.argument.lower() for item in pending}:
                 return "Already waiting for the user's approval."
             pending.append(approvals.add("open_app", app, tool_message))
+            activity.record("assistant", name, app, "asked")
             return "Waiting for the user's approval. The app is not open yet."
         if name == "list_files":
             listing = list_files(str(args.get("path", "."))) or "(empty folder)"
             if len(listing) > MAX_TOOL_CHARS:
                 listing = listing[:MAX_TOOL_CHARS] + "\n(list cut short)"
+            activity.record("assistant", name, argument, "done")
             return listing
         if name == "get_date_time":
+            activity.record("assistant", name, argument, "done")
             return datetime.now().astimezone().strftime("%A, %d %B %Y, %H:%M (UTC%z)")
         raise ValueError(f"unknown tool: {name}")
     except (OSError, ValueError, RuntimeError) as exc:
+        activity.record("assistant", name, argument, "failed", str(exc))
         return f"Error: {exc}"
 
 

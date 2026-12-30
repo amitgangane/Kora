@@ -18,16 +18,19 @@ Kora/
 │   ├── agent.py          — LLM client: Ollama, cloud API, or auto fallback; tool calling (OpenAI SDK)
 │   ├── static/           — chat window (index.html, app.js, style.css), served at /
 │   ├── memory.py         — recent turns of each conversation (in memory)
+│   ├── activity.py       — log of actions, in logs/activity.jsonl
 │   ├── approvals.py      — actions waiting for the user's yes or no (in memory)
 │   ├── auth.py           — API key auth: X-API-Key header, FastAPI dependency injection
 │   ├── tools.py          — OS tools: open_app (allow-list), read_file + run_shell (confined to FILES_ROOT)
-│   └── routes.py         — Endpoints: GET /health (open), POST /chat, /chat/stream and /approvals/{id} (auth required)
+│   └── routes.py         — Endpoints: GET /health (open), POST /chat, /chat/stream, /approvals/{id} and GET /activity (auth required)
 ├── .github/
 │   └── workflows/
 │       └── ci.yml        — GitHub Actions: runs pytest on push/PR to main (Python 3.12, Ubuntu + Windows)
 ├── evals/
 │   └── tool_calling.py   — checks which action a real Ollama model picks (manual, not in CI)
 └── tests/
+    ├── conftest.py       — keeps test entries out of the real activity log
+    ├── test_activity.py  — what is logged, and what must not be
     ├── test_actions.py   — LLM tool calls, approvals, conversation memory and streaming, mocked LLM
     ├── test_tools.py     — app allow-list, injection rejection, path confinement
     ├── test_agent.py     — mocked OpenAI client, provider selection, local→cloud fallback, timeouts
@@ -94,6 +97,7 @@ Values in `.env` replace variables already set in the terminal. Restart the serv
 - `MODEL` and `OLLAMA_BASE_URL`: the Ollama model name (pull it first) and the server address. For actions, use a model that supports tools, such as `qwen3:4b`. `gemma3:4b` does not, so it can only chat.
 - `LLM_API_BASE_URL`, `LLM_API_KEY` and `LLM_API_MODEL`: the cloud provider settings. Any OpenAI-compatible endpoint works. The URL defaults to OpenAI. The key and model are required for `api` mode, and for `auto` mode to have a fallback.
 - `FILES_ROOT`: the only folder `read_file` and `run_shell` may read or list.
+- `LOG_DIR`: folder for the activity log (default: `logs/` in the project, ignored by git).
 - `ALLOWED_APPS`: comma-separated names `open_app` may launch, case-insensitive. It replaces the default list (`DEFAULT_ALLOWED_APPS` in `tools.py`).
 
 In `api` mode, and when `auto` falls back, chat messages leave the machine and go to the cloud provider. OS actions always run locally.
@@ -106,7 +110,7 @@ uvicorn backend.main:app --reload
 
 The API is available at `http://127.0.0.1:8000`. Open that address in a browser for the chat window. Interactive docs at `/docs`.
 
-The chat window asks once for your `API_KEY` and keeps it in that browser's local storage. **Change key** removes it. When Kora wants to open an app, the window shows Yes and No buttons. Replies appear as they are written, and **Stop** ends one early.
+The chat window asks once for your `API_KEY` and keeps it in that browser's local storage. **Change key** removes it. When Kora wants to open an app, the window shows Yes and No buttons. Replies appear as they are written, and **Stop** ends one early. **Activity** shows what Kora did.
 
 ## Run tests
 
@@ -176,6 +180,17 @@ curl -X POST http://127.0.0.1:8000/approvals/THE_ID \
 
 An approval works once and expires after 5 minutes. After that, the response is 404. Typing "yes" in the chat does not approve anything.
 
+### GET /activity
+Requires `X-API-Key` header. Returns the latest logged actions, newest first. `limit` is 1 to 500 (default 100).
+
+```json
+[{"time": "2026-12-30T18:52:19+05:30", "source": "assistant", "action": "open_app", "argument": "calc", "outcome": "done", "detail": ""}]
+```
+
+- `source`: `assistant` if the LLM asked, `api` if a client named the action directly
+- `outcome`: `asked`, `done`, `failed` or `refused`
+- `detail`: the reason, if it failed
+
 ### Shell commands
 
 The `shell` action supports a fixed set of commands. They are implemented in Python and behave the same on every OS:
@@ -200,6 +215,7 @@ A missing file gives a 200 response with `returncode` 1 and a message in `stderr
 - **Approval for LLM actions**: the LLM cannot open an app itself. The approval comes from the client, never from text the model writes, and the app is checked against the allow-list again when approved. A direct `open_app` request from a client needs no extra approval.
 - **No actions for the cloud**: only the local model gets tools, so file names are not sent to a cloud provider.
 - **Local turns stay local**: messages answered by the local model are never sent to the cloud as history. In `auto` mode, the cloud model therefore does not know what was said to the local one.
+- **Activity log**: every action is logged with its result, including blocked ones. Chat messages, replies and file contents are not logged, but file names, app names and shell commands are. The log is kept on this computer and limited to two files of about 1 MB each. If it cannot be written, the action still runs.
 - **App verification**: On Windows, `open_app` uses `shutil.which()` to verify an app exists before launching. Missing apps and failed launches return 400.
 - **Error handling**: `routes.py` maps tool errors (`OSError`, including `FileNotFoundError` and `PermissionError`, and `ValueError`) to 400. LLM failures return 503 (no provider reachable or configured), 502 (the provider returned an error) or 504 (the model took longer than `LLM_TIMEOUT`).
 - Keep the server bound to localhost. Treat all action arguments as untrusted input. Do not expose `.env` or command output containing secrets.
@@ -283,7 +299,7 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 - [x] Connect `/chat` to AI model using configuration from `.env` (Ollama, gemma3:4b)
 - [x] Restructure project: separate models, agent, routes, and tools
 - [x] Set up GitHub Actions CI pipeline
-- [x] Comprehensive test suite: 188 tests across tools, agent, API, and auth
+- [x] Comprehensive test suite: 197 tests across tools, agent, API, auth, and activity log
 - [x] Replace unrestricted shell execution with a safe command allow-list
 - [x] Harden `open_app`: reject shell metacharacters, verify apps on Windows
 - [x] Fix error handling: catch `TimeoutExpired`, `PermissionError`, `OSError` in routes
@@ -301,10 +317,10 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 - [x] Add a simple web chat window with Yes/No approval buttons
 - [x] Add conversation memory
 - [x] Stream replies, with a Stop button
+- [x] Add an activity log
 
 ### Remaining
 - [ ] Remember conversations and facts after a restart
-- [ ] Add structured logging
 - [ ] Turn the web chat window into a desktop app
 - [ ] Allow actions with a cloud model, once everything works locally (needs a decision on what may leave the computer)
 - [ ] Read and analyse documents, using RAG (last, after the other stages)

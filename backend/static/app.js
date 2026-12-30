@@ -4,6 +4,7 @@ const KEY = "kora-api-key";
 const APP_NAMES = {
   calc: "Calculator", mspaint: "Paint", notepad: "Notepad", explorer: "File Explorer",
 };
+const appName = (app) => APP_NAMES[app.toLowerCase()] ?? app;
 const $ = (id) => document.getElementById(id);
 const messages = $("messages");
 let conversationId = null; // the server's memory of this chat
@@ -36,13 +37,13 @@ function add(kind, text) {
   return item;
 }
 
-async function request(path, body, signal) {
+async function request(path, body, signal, method = "POST") {
   let response;
   try {
     response = await fetch(path, {
-      method: "POST",
+      method,
       headers: { "Content-Type": "application/json", "X-API-Key": localStorage.getItem(KEY) },
-      body: JSON.stringify(body),
+      body: body && JSON.stringify(body),
       signal,
     });
   } catch (error) {
@@ -93,7 +94,7 @@ function showError(error) {
 }
 
 function addChoices(approval) {
-  const name = APP_NAMES[approval.argument.toLowerCase()] ?? approval.argument;
+  const name = appName(approval.argument);
   const row = document.createElement("div");
   row.className = "choices";
   const choose = (label, approve) => {
@@ -188,6 +189,58 @@ function finish() {
   messages.removeAttribute("aria-busy");
   if (!$("chat").hidden) $("message").focus();
 }
+
+function describe({ action, argument }) {
+  if (action === "open_app") return `Open ${appName(argument)}`;
+  if (action === "list_files") {
+    return [".", "/", ""].includes(argument) ? "List your files" : `List files in ${argument}`;
+  }
+  if (action === "get_date_time") return "Check the date and time";
+  if (action === "read_file") return `Read ${argument}`;
+  if (action === "shell") return `Run “${argument}”`;
+  return `${action} ${argument}`;
+}
+
+const OUTCOMES = {
+  asked: "Asked for your approval", done: "Done", failed: "Failed", refused: "You said no",
+};
+
+$("show-activity").addEventListener("click", async () => {
+  const list = $("activity-list");
+  const note = $("activity-note");
+  list.replaceChildren();
+  note.className = "waiting";
+  note.textContent = "Loading…";
+  $("activity").showModal();
+  try {
+    const entries = await (await request("/activity", undefined, undefined, "GET")).json();
+    note.textContent = entries.length ? "" : "Nothing yet. Actions will show up here.";
+    for (const entry of entries) {
+      const item = document.createElement("li");
+      const info = document.createElement("small");
+      item.textContent = describe(entry);
+      const outcome = OUTCOMES[entry.outcome] ?? entry.outcome;
+      const via = entry.source === "api" ? " · requested directly, not in chat" : "";
+      info.textContent = `${new Date(entry.time).toLocaleString()} · ${outcome}${via}`;
+      item.append(info);
+      if (entry.detail) {
+        const detail = document.createElement("small");
+        detail.className = "error";
+        detail.textContent = entry.detail;
+        item.append(detail);
+      }
+      list.append(item);
+    }
+  } catch (error) {
+    if (error instanceof KeyError) {
+      $("activity").close();
+      showKeyForm(error.message);
+      return;
+    }
+    note.className = "error";
+    note.textContent = error.message;
+  }
+});
 
 $("key-form").addEventListener("submit", (event) => {
   event.preventDefault();

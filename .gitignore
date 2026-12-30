@@ -3,3 +3,4 @@
 __pycache__/
 *.py[cod]
 CI_EXPLAINED.md
+logs/

@@ -4,11 +4,11 @@ import json
 from collections.abc import Generator
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from openai import APIError, APITimeoutError
 
-from backend import approvals, memory
+from backend import activity, approvals, memory
 from backend.agent import AgentReply, LLMUnavailableError, chat as agent_chat, stream_chat
 from backend.auth import require_api_key
 from backend.models import (
@@ -28,19 +28,29 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-def _run_action(action: str, argument: str) -> Any:
-    """Run one action and turn its errors into HTTP 400."""
+def _perform(action: str, argument: str) -> Any:
+    if action == "open_app":
+        return open_app(argument)
+    if action == "read_file":
+        return read_file(argument)
+    if action == "shell":
+        return run_shell(argument)
+    raise ValueError(f"unknown action: {action}")
+
+
+def _run_action(source: str, action: str, argument: str) -> Any:
+    """Run and log one action, and turn its errors into HTTP 400."""
     try:
-        if action == "open_app":
-            return open_app(argument)
-        if action == "read_file":
-            return read_file(argument)
-        if action == "shell":
-            return run_shell(argument)
+        result = _perform(action, argument)
     except (OSError, ValueError, RuntimeError) as exc:
         # OSError covers FileNotFoundError and PermissionError.
+        activity.record(source, action, argument, "failed", str(exc))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    raise HTTPException(status_code=400, detail=f"unknown action: {action}")
+    if action == "shell" and result["returncode"] != 0:
+        activity.record(source, action, argument, "failed", result["stderr"].strip())
+    else:
+        activity.record(source, action, argument, "done")
+    return result
 
 
 class _ReplyStream(StreamingResponse):
@@ -98,7 +108,7 @@ def chat(request: ChatRequest, _key: str = Depends(require_api_key)) -> ChatResp
     if not request.argument:
         raise HTTPException(status_code=400, detail="argument is required for an action")
 
-    result = _run_action(request.action, request.argument)
+    result = _run_action("api", request.action, request.argument)
     return ChatResponse(reply=f"Completed {request.action}", result=result)
 
 
@@ -141,12 +151,21 @@ def decide(
     if item is None:
         raise HTTPException(status_code=404, detail="approval not found, already used or expired")
     if not decision.approve:
+        activity.record("assistant", item.action, item.argument, "refused")
         item.tool_message["content"] = f"The user said no. {item.argument} was not opened."
         return ChatResponse(reply=f"OK, I won't open {item.argument}.")
     try:
-        result = _run_action(item.action, item.argument)
+        result = _run_action("assistant", item.action, item.argument)
     except HTTPException as exc:
         item.tool_message["content"] = f"The user approved, but it failed: {exc.detail}"
         raise
     item.tool_message["content"] = f"The user approved. {item.argument} was opened."
     return ChatResponse(reply=f"Opening {item.argument}.", result=result)
+
+
+@router.get("/activity")
+def recent_activity(
+    limit: int = Query(100, ge=1, le=500), _key: str = Depends(require_api_key)
+) -> list[dict[str, Any]]:
+    """What Kora did lately, newest first."""
+    return activity.recent(limit)

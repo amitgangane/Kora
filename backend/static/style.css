@@ -38,3 +38,14 @@ button:disabled { opacity: .55; cursor: default; }
 .choices { align-self: flex-start; display: flex; flex-wrap: wrap; gap: 8px; }
 #chat-form { display: flex; gap: 8px; padding: 12px 0 16px; }
 #chat-form input { flex: 1; }
+dialog {
+  width: min(640px, calc(100vw - 32px)); max-height: 80dvh; padding: 16px;
+  background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 12px;
+}
+dialog::backdrop { background: rgb(0 0 0 / .5); }
+.dialog-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+#activity-list { list-style: none; margin: 0; padding: 0; }
+#activity-list li { padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+#activity-list small { display: block; color: var(--muted); }
+#activity-list small.error { color: var(--error); }
+@media (max-width: 480px) { #actions button { padding: 8px; font-size: 14px; } }

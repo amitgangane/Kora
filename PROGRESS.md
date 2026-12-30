@@ -15,7 +15,7 @@ _Last updated: 2026-12-30_
 |---|---|---|
 | 1. Foundation | API, login, local and cloud chat, basic OS actions, tests, CI | ✅ Done |
 | 2. Brain | LLM picks and runs actions, conversation memory, system prompt | ✅ Done |
-| 3. Safety | Approval before powerful actions, structured logging | 🟡 Approval done, logging next |
+| 3. Safety | Approval before powerful actions, structured logging | ✅ Done |
 | 4. Interface | Desktop or web client, streaming replies | 🟡 Web chat window and streaming done, desktop app next |
 | 5. Abilities | Write and search for files, reminders, clipboard, web search, voice | ⬜ Not started |
 | 6. Packaging | Installer, start with Windows, settings screen | ⬜ Not started |
@@ -32,7 +32,8 @@ _Last updated: 2026-12-30_
 - [x] Set `MODEL=qwen3:4b` in `.env` (`gemma3:4b` can only chat)
 - [x] Add conversation memory
 - [ ] Decide whether Kora should remember things after a restart
-- [ ] Add structured logging
+- [x] Add an activity log
+- [ ] Add more tools: create notes, find files, reminders, clipboard
 - [ ] Turn the chat window into a desktop app
 - [ ] After all tools work locally: switch to a smarter cloud model with a real API key. Decide first which actions and data it may use, then rerun `evals/tool_calling.py` against it (the script needs a small change for that)
 
@@ -52,6 +53,7 @@ Newest first.
 - Added a chat window at `http://127.0.0.1:8000/` with Yes and No buttons, because copying approval ids from `/docs` was awkward and error-prone.
 - Added conversation memory and a New chat button. In a live chat, `qwen3:4b` recalled a name from seven messages earlier and knew which app had been approved and which refused. This completes stage 2.
 - Replies now stream into the chat window, with a Stop button. In one test, a reply of about 100 words started after 7.9 seconds and finished after 9.9; the first wait is the model thinking.
+- Added an activity log and an Activity button in the chat window. This completes stage 3.
 
 ### 2026-12-29: Security and reliability fixes
 
@@ -135,6 +137,7 @@ Newest first.
 
 | Date | Decision | Reason |
 |---|---|---|
+| 2026-12-30 | Log actions, but never chat text or file contents | Shows what Kora did without keeping private conversations |
 | 2026-12-30 | Build and test everything with local models, then move to a smarter cloud model | Development stays free and private |
 | 2026-12-30 | Memory is short and lost on restart | The local model has little room, and nothing private is saved to disk |
 | 2026-12-30 | Build document reading last, as its own stage | It needs RAG to handle large or many documents, so the LLM has no file-reading action until then |
