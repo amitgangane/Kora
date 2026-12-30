@@ -9,9 +9,10 @@ import pytest
 from fastapi.testclient import TestClient
 from openai import BadRequestError
 
-from backend import approvals
+from backend import approvals, memory
 from backend.agent import MAX_ROUNDS, chat
 from backend.main import app
+from backend.memory import Turn
 
 client = TestClient(app)
 HEADERS = {"X-API-Key": "test-secret-key"}
@@ -26,6 +27,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("ALLOWED_APPS", "calc,notepad")
     monkeypatch.setenv("FILES_ROOT", str(tmp_path))
     approvals._pending.clear()
+    memory._conversations.clear()
     return tmp_path
 
 
@@ -210,3 +212,129 @@ def test_pending_approvals_are_limited():
     for _ in range(approvals.MAX_PENDING + 5):
         approvals.add("open_app", "calc")
     assert len(approvals._pending) == approvals.MAX_PENDING
+
+
+# --- conversation memory ---
+
+def _say(message, conversation_id=None) -> dict:
+    body = {"message": message, "conversation_id": conversation_id}
+    return client.post("/chat", json=body, headers=HEADERS).json()
+
+
+def _seen(model) -> list[tuple[str, str]]:
+    """What the model was sent last, without the system prompt."""
+    return [(m["role"], m["content"]) for m in model.call_args.kwargs["messages"][1:]]
+
+
+def _turn(user, answer, provider="ollama") -> Turn:
+    return Turn(provider, [
+        {"role": "user", "content": user}, {"role": "assistant", "content": answer},
+    ])
+
+
+def test_second_message_includes_the_first(model):
+    model.side_effect = [_answer("Hi Sam!"), _answer("Sam.")]
+    first = _say("I'm Sam")
+    second = _say("What's my name?", first["conversation_id"])
+    assert second["conversation_id"] == first["conversation_id"]
+    assert _seen(model) == [
+        ("user", "I'm Sam"), ("assistant", "Hi Sam!"), ("user", "What's my name?"),
+    ]
+
+
+@pytest.mark.parametrize("conversation_id", [None, "unknown"])
+def test_conversations_are_separate(model, conversation_id):
+    model.side_effect = [_answer("Hi Sam!"), _answer("I don't know.")]
+    first = _say("I'm Sam")
+    second = _say("What's my name?", conversation_id)
+    assert second["conversation_id"] not in (first["conversation_id"], conversation_id)
+    assert _seen(model) == [("user", "What's my name?")]
+
+
+@pytest.mark.parametrize("approve, expected", [
+    (None, "Waiting for the user's approval. The app is not open yet."),
+    (True, "The user approved. calc was opened."),
+    (False, "The user said no. calc was not opened."),
+])
+def test_model_learns_the_decision(model, approve, expected):
+    model.side_effect = [_answer("", ("open_app", {"app_name": "calc"})), _answer("ok")]
+    first = _say("open calc")
+    if approve is not None:
+        url = f"/approvals/{first['approvals'][0]['id']}"
+        client.post(url, json={"approve": approve}, headers=HEADERS)
+    _say("did it open?", first["conversation_id"])
+    assert ("tool", expected) in _seen(model)
+
+
+def test_model_learns_that_opening_failed(model):
+    model.side_effect = [_answer("", ("open_app", {"app_name": "calc"})), _answer("ok")]
+    first = _say("open calc")
+    model.popen.side_effect = OSError("broken")
+    url = f"/approvals/{first['approvals'][0]['id']}"
+    assert client.post(url, json={"approve": True}, headers=HEADERS).status_code == 400
+    _say("did it open?", first["conversation_id"])
+    assert ("tool", "The user approved, but it failed: broken") in _seen(model)
+
+
+def test_failed_reply_is_not_remembered(model):
+    error = httpx.Request("POST", "http://test")
+    model.side_effect = [
+        _answer("Hi!"),
+        BadRequestError("bad", response=httpx.Response(400, request=error), body=None),
+        _answer("ok"),
+    ]
+    conversation = _say("one")["conversation_id"]
+    _say("two", conversation)
+    _say("three", conversation)
+    assert _seen(model) == [("user", "one"), ("assistant", "Hi!"), ("user", "three")]
+
+
+def test_cloud_never_sees_local_turns(model, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "api")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_API_MODEL", "m")
+    model.side_effect = [_answer("ok")]
+    chat("now", [_turn("private", "secret-file.txt"), _turn("cloud q", "cloud a", "api")])
+    assert _seen(model) == [("user", "cloud q"), ("assistant", "cloud a"), ("user", "now")]
+
+
+def test_model_without_tools_gets_plain_history(model):
+    error = BadRequestError(
+        "x does not support tools",
+        response=httpx.Response(400, request=httpx.Request("POST", "http://test")), body=None,
+    )
+    listing = Turn("ollama", [
+        {"role": "user", "content": "files?"},
+        {"role": "assistant", "content": "", "tool_calls": []},
+        {"role": "tool", "tool_call_id": "1", "content": "a.txt"},
+        {"role": "assistant", "content": "You have a.txt."},
+    ])
+    model.side_effect = [error, _answer("ok")]
+    chat("thanks", [listing])
+    assert _seen(model) == [
+        ("user", "files?"), ("assistant", "You have a.txt."), ("user", "thanks"),
+    ]
+
+
+def test_old_turns_are_dropped():
+    conversation, _ = memory.history(None)
+    for i in range(memory.MAX_TURNS + 3):
+        memory.remember(conversation, _turn(f"q{i}", "a"))
+    turns = memory.history(conversation)[1]
+    assert len(turns) == memory.MAX_TURNS
+    assert turns[-1].messages[0]["content"] == f"q{memory.MAX_TURNS + 2}"
+
+
+def test_long_turns_are_limited_by_size():
+    conversation, _ = memory.history(None)
+    for i in range(3):
+        memory.remember(conversation, _turn(f"q{i}", "a" * (memory.MAX_CHARS // 2)))
+    assert [t.messages[0]["content"] for t in memory.history(conversation)[1]] == ["q2"]
+
+
+def test_number_of_conversations_is_limited():
+    first, _ = memory.history(None)
+    for _ in range(memory.MAX_CONVERSATIONS):
+        memory.history(None)
+    assert len(memory._conversations) == memory.MAX_CONVERSATIONS
+    assert memory.history(first)[0] != first

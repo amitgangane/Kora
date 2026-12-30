@@ -9,6 +9,8 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1)
     action: str | None = None
     argument: str | None = None
+    # From an earlier response, to continue that conversation.
+    conversation_id: str | None = None
 
 
 class Approval(BaseModel):
@@ -27,3 +29,4 @@ class ChatResponse(BaseModel):
     reply: str
     result: Any | None = None
     approvals: list[Approval] = []
+    conversation_id: str | None = None

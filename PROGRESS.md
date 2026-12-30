@@ -14,7 +14,7 @@ _Last updated: 2026-12-30_
 | Stage | Goal | Status |
 |---|---|---|
 | 1. Foundation | API, login, local and cloud chat, basic OS actions, tests, CI | ✅ Done |
-| 2. Brain | LLM picks and runs actions, conversation memory, system prompt | 🟡 Actions and system prompt done, memory next |
+| 2. Brain | LLM picks and runs actions, conversation memory, system prompt | ✅ Done |
 | 3. Safety | Approval before powerful actions, structured logging | 🟡 Approval done, logging next |
 | 4. Interface | Desktop or web client, streaming replies | 🟡 Web chat window done |
 | 5. Abilities | Write and search for files, reminders, clipboard, web search, voice | ⬜ Not started |
@@ -31,7 +31,8 @@ _Last updated: 2026-12-30_
 - [x] Let the LLM request actions, with approval before it opens an app
 - [x] Add a system prompt
 - [x] Set `MODEL=qwen3:4b` in `.env` (`gemma3:4b` can only chat)
-- [ ] Add conversation memory
+- [x] Add conversation memory
+- [ ] Decide whether Kora should remember things after a restart
 - [ ] Add structured logging
 
 ## Work log
@@ -48,6 +49,7 @@ Newest first.
 - Kora now understands requests such as "open Calculator". It asks first, and opens the app only after approval through `/approvals/{id}`. Listing files and telling the time need no approval.
 - Reran the test with Kora's real prompt and actions: 23 of 23 correct, median 4.3 seconds, slowest 24.9. Requests that need two model calls took 15 to 26 seconds.
 - Added a chat window at `http://127.0.0.1:8000/` with Yes and No buttons, because copying approval ids from `/docs` was awkward and error-prone.
+- Added conversation memory and a New chat button. In a live chat, `qwen3:4b` recalled a name from seven messages earlier and knew which app had been approved and which refused. This completes stage 2.
 
 ### 2026-12-29: Security and reliability fixes
 
@@ -124,6 +126,7 @@ Newest first.
 
 | Date | Decision | Reason |
 |---|---|---|
+| 2026-12-30 | Memory is short and lost on restart | The local model has little room, and nothing private is saved to disk |
 | 2026-12-30 | Build document reading last, as its own stage | It needs RAG to handle large or many documents, so the LLM has no file-reading action until then |
 | 2026-12-30 | The LLM must get approval to open an app | A model can misunderstand, so the user has the final say |
 | 2026-12-30 | Only the local model gets actions | Keeps file names off cloud servers |

@@ -6,6 +6,8 @@ const APP_NAMES = {
 };
 const $ = (id) => document.getElementById(id);
 const messages = $("messages");
+let conversationId = null; // the server's memory of this chat
+let chatNumber = 0; // goes up with each new chat, so late replies can be dropped
 
 class KeyError extends Error {}
 
@@ -13,13 +15,13 @@ function showKeyForm(error = "") {
   localStorage.removeItem(KEY);
   $("key-error").textContent = error;
   $("key-form").hidden = false;
-  $("chat").hidden = $("change-key").hidden = true;
+  $("chat").hidden = $("actions").hidden = true;
   $("key").focus();
 }
 
 function showChat() {
   $("key-form").hidden = true;
-  $("chat").hidden = $("change-key").hidden = false;
+  $("chat").hidden = $("actions").hidden = false;
   if (!messages.childElementCount) add("kora", "Hello! What can I do for you?");
   $("message").focus();
 }
@@ -99,15 +101,24 @@ $("chat-form").addEventListener("submit", async (event) => {
   add("user", text);
   const waiting = add("kora waiting", "Thinking…");
   const start = Date.now();
+  const chat = chatNumber;
   const timer = setInterval(() => {
     waiting.textContent = `Thinking… ${Math.round((Date.now() - start) / 1000)}s`;
   }, 1000);
   try {
-    const data = await post("/chat", { message: text });
+    const data = await post("/chat", {
+      message: text, conversation_id: conversationId,
+    });
+    if (chat !== chatNumber) return; // the user started a new chat meanwhile
     waiting.remove();
+    if (conversationId && data.conversation_id !== conversationId) {
+      add("kora waiting", "I was restarted, so I've forgotten our earlier messages.");
+    }
+    conversationId = data.conversation_id;
     add("kora", data.reply || "(no reply)");
     (data.approvals ?? []).forEach(addChoices);
   } catch (error) {
+    if (chat !== chatNumber) return;
     waiting.remove();
     showError(error);
   } finally {
@@ -124,6 +135,13 @@ $("key-form").addEventListener("submit", (event) => {
   if (!key) return;
   localStorage.setItem(KEY, key);
   $("key").value = "";
+  showChat();
+});
+
+$("new-chat").addEventListener("click", () => {
+  conversationId = null;
+  chatNumber += 1;
+  messages.replaceChildren();
   showChat();
 });
 

@@ -29,6 +29,7 @@ from openai import (
 
 from backend import approvals
 from backend.approvals import PendingAction
+from backend.memory import Turn
 from backend.tools import allowed_apps, check_app, list_files
 
 DEFAULT_TIMEOUT_SECONDS = 120.0
@@ -39,6 +40,7 @@ TOOLS_PROMPT = (
     " Use a tool only when the request needs one of them. Otherwise answer directly."
     " If no tool can do what is asked, say so. Never claim an app was opened:"
     " the user has to approve it first."
+    " Earlier tool results may be out of date, so call the tool again when asked again."
 )
 NO_TOOLS_PROMPT = (
     " You can only chat. You cannot open apps, see files, or know the current date or time."
@@ -61,6 +63,7 @@ class LLMUnavailableError(RuntimeError):
 class AgentReply:
     reply: str
     approvals: list[PendingAction] = field(default_factory=list)
+    turn: Turn | None = None  # what to remember about this exchange
 
 
 @dataclass(frozen=True)
@@ -166,7 +169,9 @@ def tool_definitions() -> list[dict]:
     ]
 
 
-def _run_tool(name: str, arguments: str, pending: list[PendingAction]) -> str:
+def _run_tool(
+    name: str, arguments: str, pending: list[PendingAction], tool_message: dict
+) -> str:
     """Handle one tool call and return the text the model sees."""
     try:
         args = json.loads(arguments or "{}")
@@ -174,8 +179,9 @@ def _run_tool(name: str, arguments: str, pending: list[PendingAction]) -> str:
             raise ValueError("arguments must be an object")
         if name == "open_app":
             app = check_app(str(args.get("app_name", "")))
-            if app.lower() not in {item.argument.lower() for item in pending}:
-                pending.append(approvals.add("open_app", app))
+            if app.lower() in {item.argument.lower() for item in pending}:
+                return "Already waiting for the user's approval."
+            pending.append(approvals.add("open_app", app, tool_message))
             return "Waiting for the user's approval. The app is not open yet."
         if name == "list_files":
             listing = list_files(str(args.get("path", "."))) or "(empty folder)"
@@ -193,33 +199,58 @@ def _approval_question(pending: list[PendingAction]) -> str:
     return f"Open {' and '.join(item.argument for item in pending)}?"
 
 
-def _complete(provider: Provider, message: str) -> AgentReply:
+def _past_messages(turns: list[Turn], provider: Provider, use_tools: bool) -> list[dict]:
+    """Earlier messages this provider may see, oldest first."""
+    if provider.name != "ollama":
+        # Never send turns that were answered on this computer to the cloud.
+        turns = [turn for turn in turns if turn.provider == provider.name]
+    messages = []
+    for turn in turns:
+        if use_tools:
+            messages.extend(turn.messages)
+            continue
+        # Without tools, keep only the question and the final answer.
+        last = turn.messages[-1]
+        if last["role"] == "assistant" and last["content"]:
+            messages.extend([turn.messages[0], last])
+    return messages
+
+
+def _complete(provider: Provider, message: str, turns: list[Turn]) -> AgentReply:
     client = get_client(provider)
     use_tools = provider.name == "ollama"
-    system = {"role": "system", "content": SYSTEM_PROMPT + (TOOLS_PROMPT if use_tools else NO_TOOLS_PROMPT)}
-    messages: list[dict] = [system, {"role": "user", "content": message}]
+    # Messages of this exchange. They are remembered once it is answered.
+    new: list[dict] = [{"role": "user", "content": message}]
+
+    def build() -> list[dict]:
+        prompt = SYSTEM_PROMPT + (TOOLS_PROMPT if use_tools else NO_TOOLS_PROMPT)
+        return [
+            {"role": "system", "content": prompt},
+            *_past_messages(turns, provider, use_tools),
+            *new,
+        ]
+
     pending: list[PendingAction] = []
 
     for remaining in reversed(range(MAX_ROUNDS)):
         extra = {"tools": tool_definitions()} if use_tools and remaining else {}
         try:
             response = client.chat.completions.create(
-                model=provider.model, messages=messages, **extra
+                model=provider.model, messages=build(), **extra
             )
         except BadRequestError as exc:
             if not extra or "does not support tools" not in str(exc):
                 raise
             # A model without tool support can still chat.
             use_tools = False
-            system["content"] = SYSTEM_PROMPT + NO_TOOLS_PROMPT
-            response = client.chat.completions.create(model=provider.model, messages=messages)
+            response = client.chat.completions.create(model=provider.model, messages=build())
 
         answer = response.choices[0].message
         calls = answer.tool_calls if use_tools and remaining else None
         if not calls:
             break
 
-        messages.append({
+        new.append({
             "role": "assistant",
             "content": answer.content or "",
             "tool_calls": [
@@ -233,26 +264,31 @@ def _complete(provider: Provider, message: str) -> AgentReply:
         })
         waiting = len(pending)
         for call in calls:
-            result = _run_tool(call.function.name, call.function.arguments, pending)
-            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+            result = {"role": "tool", "tool_call_id": call.id, "content": ""}
+            result["content"] = _run_tool(
+                call.function.name, call.function.arguments, pending, result
+            )
+            new.append(result)
         # Only approvals were requested: ask the user now, without another
         # slow model call.
         if len(pending) - waiting == len(calls):
-            return AgentReply(_approval_question(pending), pending)
+            return AgentReply(_approval_question(pending), pending, Turn(provider.name, new))
 
     reply = answer.content or ""
+    new.append({"role": "assistant", "content": reply})
     if pending:
         reply = f"{reply}\n\n{_approval_question(pending)}".strip()
-    return AgentReply(reply, pending)
+    return AgentReply(reply, pending, Turn(provider.name, new))
 
 
-def chat(message: str) -> AgentReply:
+def chat(message: str, turns: list[Turn] | None = None) -> AgentReply:
+    """Answer a message, given the earlier turns of the conversation."""
     providers = get_providers()
     failures: list[str] = []
 
     for provider in providers:
         try:
-            return _complete(provider, message)
+            return _complete(provider, message, turns or [])
         except (APIConnectionError, NotFoundError) as exc:
             # APITimeoutError is a connection error too. If we did connect, the
             # model is just slow: don't resend the message to another provider.
