@@ -1,11 +1,10 @@
 """Tests for the FastAPI endpoints — full HTTP layer, mocked LLM."""
 
-import subprocess
 from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
-from openai import InternalServerError
+from openai import APITimeoutError, InternalServerError
 
 from backend.agent import LLMUnavailableError
 from backend.main import app
@@ -160,12 +159,20 @@ def test_chat_action_os_error_returns_400():
     assert "Unsupported" in response.json()["detail"]
 
 
-def test_chat_action_timeout_returns_504():
-    with _auth(), patch("backend.routes.run_shell", side_effect=subprocess.TimeoutExpired("sleep 60", 30)):
+def test_chat_open_app_failure_is_not_reported_as_success():
+    with _auth(), patch("backend.routes.open_app", side_effect=FileNotFoundError("app not found: calc")):
         response = client.post(
             "/chat",
-            json={"message": "run", "action": "shell", "argument": "echo hi"},
+            json={"message": "open", "action": "open_app", "argument": "calc"},
             headers=HEADERS,
         )
+    assert response.status_code == 400
+    assert "app not found" in response.json()["detail"]
+
+
+def test_chat_llm_timeout_returns_504():
+    error = APITimeoutError(request=httpx.Request("POST", "http://test/v1/chat/completions"))
+    with _auth(), patch("backend.routes.agent_chat", side_effect=error):
+        response = client.post("/chat", json={"message": "hi"}, headers=HEADERS)
     assert response.status_code == 504
     assert "timed out" in response.json()["detail"]

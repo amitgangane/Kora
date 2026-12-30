@@ -1,9 +1,7 @@
 """HTTP route definitions."""
 
-import subprocess
-
 from fastapi import APIRouter, Depends, HTTPException
-from openai import APIError
+from openai import APIError, APITimeoutError
 
 from backend.agent import LLMUnavailableError, chat as agent_chat
 from backend.auth import require_api_key
@@ -25,6 +23,8 @@ def chat(request: ChatRequest, _key: str = Depends(require_api_key)) -> ChatResp
             return ChatResponse(reply=agent_chat(request.message))
         except LLMUnavailableError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except APITimeoutError as exc:
+            raise HTTPException(status_code=504, detail="LLM provider timed out") from exc
         except APIError as exc:
             raise HTTPException(status_code=502, detail=f"LLM provider error: {exc}") from exc
 
@@ -40,11 +40,8 @@ def chat(request: ChatRequest, _key: str = Depends(require_api_key)) -> ChatResp
             result = run_shell(request.argument)
         else:
             raise HTTPException(status_code=400, detail=f"unknown action: {request.action}")
-    except (FileNotFoundError, ValueError, RuntimeError, PermissionError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
+        # OSError covers FileNotFoundError and PermissionError.
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except OSError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise HTTPException(status_code=504, detail=f"command timed out: {exc.cmd}") from exc
 
     return ChatResponse(reply=f"Completed {request.action}", result=result)

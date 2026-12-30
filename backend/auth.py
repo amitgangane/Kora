@@ -6,6 +6,9 @@ import secrets
 from fastapi import HTTPException, Security
 from fastapi.security import APIKeyHeader
 
+# Example values from the docs. They are public, so they protect nothing.
+PLACEHOLDER_KEYS = {"change-me", "dev-secret-key-change-me"}
+
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
@@ -14,6 +17,10 @@ def require_api_key(api_key: str | None = Security(_api_key_header)) -> str:
     expected = os.getenv("API_KEY")
     if not expected:
         raise HTTPException(status_code=500, detail="API_KEY not configured on server")
+    if expected in PLACEHOLDER_KEYS:
+        raise HTTPException(
+            status_code=500, detail="API_KEY is still the example value; set your own in .env"
+        )
     if not api_key:
         raise HTTPException(status_code=401, detail="missing X-API-Key header")
     # Constant-time comparison so response timing does not leak the key.
