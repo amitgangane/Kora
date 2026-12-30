@@ -5,7 +5,7 @@ The running record of how Kora is being built: where it stands, what was done, w
 - **`AGENT.md`** describes how the project works *now*.
 - **`PROGRESS.md`** (this file) records how it *got* here.
 
-**Keeping it up to date:** at the end of a work session, update the stage table, add an entry at the top of the work log, and record any problem that took real effort to solve. Templates are at the bottom.
+**Keeping it up to date:** after every commit, add it to the commit history and the work log, update the stage table and next steps, and record any problem or decision. If the commit changes how Kora works, update `AGENT.md` too. Templates are at the bottom.
 
 ## Current status
 
@@ -39,6 +39,21 @@ _Last updated: 2026-12-30_
 - [ ] Turn the chat window into a desktop app
 - [ ] After all tools work locally: switch to a smarter cloud model with a real API key. Decide first which actions and data it may use, then rerun `evals/tool_calling.py` against it (the script needs a small change for that)
 
+## Commit history
+
+Newest first. Commits that only update documentation are not listed. For anything older, run `git log`.
+
+| Commit | Date | Branch | What changed |
+|---|---|---|---|
+| `2a1b5ab` | 2026-12-30 | `feature/tool-calling` | Save notes, find files by name, and a running log (`logs/kora.log`) |
+| `3a2e9e2` | 2026-12-30 | `feature/tool-calling` | Activity log and Activity button |
+| `242b4a5` | 2026-12-30 | `feature/tool-calling` | Replies appear as they are written, with a Stop button |
+| `243ffc7` | 2026-12-30 | `feature/tool-calling` | Conversation memory and New chat button |
+| `55ea820` | 2026-12-30 | `feature/tool-calling` | Kora can open apps after approval; chat window with Yes and No buttons |
+| `ea0d5c6` | 2026-12-30 | `main` | Merged pull request #1 into `main` |
+| `52a91e9` | 2026-12-30 | `main` | `.env` takes priority over terminal variables |
+| `eefe386` | 2026-12-30 | `main` | Fixed the shell file access bypass; added the app allow-list and LLM timeout |
+
 ## Work log
 
 Newest first.
@@ -59,6 +74,7 @@ Newest first.
 - Set `FILES_ROOT` to a separate `Documents/Kora` folder, so Kora no longer works inside its own code.
 - Added two tools: save a note (with approval) and find files by name. `qwen3:4b` chose correctly in 29 of 29 requests (one run each): median 4.5 seconds, slowest 15.7.
 - Added a running log, `logs/kora.log`, for errors, reply times, refused requests and crashes. Before this, errors were only shown in the terminal and lost when it closed.
+- Committed the notes, file search and running log together (`2a1b5ab`), with 240 tests passing and 1 skipped (it needs a Windows permission).
 
 ### 2026-12-29: Security and reliability fixes
 
@@ -83,6 +99,13 @@ Newest first.
 ## Problems we faced
 
 Newest first.
+
+### No logs appeared, although logging was built (2026-12-30)
+
+- **What happened:** there was no `logs` folder, and `/activity` returned 404.
+- **Why:** the running server had been started before the activity log was added. Python keeps using the code it loaded at the start.
+- **Solution:** restart the server after every code or `.env` change, then refresh the chat window.
+- **Lesson:** if a new feature seems missing, restart first.
 
 ### Stop didn't really stop the model (2026-12-30)
 
@@ -161,6 +184,8 @@ Newest first.
 Copy these when adding an entry. Never paste API keys or other secrets here.
 
 ```markdown
+| `commit` | YYYY-MM-DD | `branch` | What changed |
+
 ### YYYY-MM-DD: Short title
 
 - What was done (`commit`)
