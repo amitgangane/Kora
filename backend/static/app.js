@@ -7,7 +7,7 @@ const APP_NAMES = {
 const $ = (id) => document.getElementById(id);
 const messages = $("messages");
 let conversationId = null; // the server's memory of this chat
-let chatNumber = 0; // goes up with each new chat, so late replies can be dropped
+let running = null; // AbortController of the reply being written
 
 class KeyError extends Error {}
 
@@ -36,26 +36,55 @@ function add(kind, text) {
   return item;
 }
 
-async function post(path, body) {
+async function request(path, body, signal) {
   let response;
   try {
     response = await fetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-API-Key": localStorage.getItem(KEY) },
       body: JSON.stringify(body),
+      signal,
     });
-  } catch {
+  } catch (error) {
+    if (error.name === "AbortError") throw error;
     throw new Error("Can't reach Kora. Check that the server is running.");
   }
-  const data = await response.json().catch(() => ({}));
   if (response.status === 401 || response.status === 403) {
     throw new KeyError("That key wasn't accepted. Copy it from .env and try again.");
   }
   if (!response.ok) {
-    const detail = typeof data.detail === "string" ? data.detail : `error ${response.status}`;
-    throw new Error(`Something went wrong: ${detail}`);
+    const data = await response.json().catch(() => ({}));
+    throw problem(typeof data.detail === "string" ? data.detail : `error ${response.status}`);
   }
-  return data;
+  return response;
+}
+
+const problem = (detail) => new Error(`Something went wrong: ${detail}`);
+
+// Reads the reply line by line. Calls onEvent for progress, returns the "done" event.
+async function streamChat(body, signal, onEvent) {
+  const response = await request("/chat/stream", body, signal);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  for (;;) {
+    let chunk;
+    try {
+      chunk = await reader.read();
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+      throw new Error("The connection to Kora was lost.");
+    }
+    if (chunk.done) throw new Error("The reply ended early. Please try again.");
+    const lines = (buffer + chunk.value).split("\n");
+    buffer = lines.pop();
+    for (const line of lines) {
+      if (!line) continue;
+      const event = JSON.parse(line);
+      if (event.type === "done") return event;
+      if (event.type === "error") throw problem(event.detail);
+      onEvent(event);
+    }
+  }
 }
 
 function showError(error) {
@@ -77,7 +106,7 @@ function addChoices(approval) {
       add("user", label);
       try {
         const id = encodeURIComponent(approval.id);
-        await post(`/approvals/${id}`, { approve });
+        await request(`/approvals/${id}`, { approve });
         add("kora", approve ? `Opening ${name}.` : `OK, I won't open ${name}.`);
       } catch (error) {
         showError(error);
@@ -94,39 +123,71 @@ function addChoices(approval) {
 
 $("chat-form").addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (running) {
+    running.abort();
+    return;
+  }
   const text = $("message").value.trim();
-  if (!text || $("send").disabled) return;
+  if (!text) return;
   $("message").value = "";
-  $("send").disabled = true;
   add("user", text);
-  const waiting = add("kora waiting", "Thinking…");
+
+  const abort = new AbortController();
+  running = abort;
+  $("send").textContent = "Stop";
+  $("message").required = false; // so Stop works while the box is empty
+  messages.setAttribute("aria-busy", "true");
+  const bubble = add("kora waiting", "Thinking…");
   const start = Date.now();
-  const chat = chatNumber;
-  const timer = setInterval(() => {
-    waiting.textContent = `Thinking… ${Math.round((Date.now() - start) / 1000)}s`;
-  }, 1000);
+  let status = "Thinking…";
+  let reply = "";
+
+  const show = () => {
+    const atBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 40;
+    bubble.classList.toggle("waiting", !reply);
+    bubble.textContent = reply || `${status} ${Math.round((Date.now() - start) / 1000)}s`;
+    if (atBottom) messages.scrollTop = messages.scrollHeight;
+  };
+  const timer = setInterval(() => { if (!reply) show(); }, 1000);
+
   try {
-    const data = await post("/chat", {
-      message: text, conversation_id: conversationId,
+    const body = { message: text, conversation_id: conversationId };
+    const data = await streamChat(body, abort.signal, (update) => {
+      if (update.type === "text") reply += update.text;
+      if (update.type === "reset") reply = "";
+      if (update.type === "status") status = update.text;
+      show();
     });
-    if (chat !== chatNumber) return; // the user started a new chat meanwhile
-    waiting.remove();
+    if (running !== abort) return; // the user started a new chat meanwhile
     if (conversationId && data.conversation_id !== conversationId) {
       add("kora waiting", "I was restarted, so I've forgotten our earlier messages.");
     }
     conversationId = data.conversation_id;
-    add("kora", data.reply || "(no reply)");
+    reply = data.reply || "(no reply)";
+    show();
     (data.approvals ?? []).forEach(addChoices);
   } catch (error) {
-    if (chat !== chatNumber) return;
-    waiting.remove();
-    showError(error);
+    if (running !== abort) return;
+    if (error.name === "AbortError") {
+      reply = `${reply}\n(stopped)`.trim();
+      show();
+    } else {
+      bubble.remove();
+      showError(error);
+    }
   } finally {
     clearInterval(timer);
-    $("send").disabled = false;
-    if (!$("chat").hidden) $("message").focus();
+    if (running === abort) finish();
   }
 });
+
+function finish() {
+  running = null;
+  $("send").textContent = "Send";
+  $("message").required = true;
+  messages.removeAttribute("aria-busy");
+  if (!$("chat").hidden) $("message").focus();
+}
 
 $("key-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -140,7 +201,10 @@ $("key-form").addEventListener("submit", (event) => {
 
 $("new-chat").addEventListener("click", () => {
   conversationId = null;
-  chatNumber += 1;
+  if (running) {
+    running.abort();
+    finish();
+  }
   messages.replaceChildren();
   showChat();
 });

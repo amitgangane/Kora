@@ -21,14 +21,14 @@ Kora/
 │   ├── approvals.py      — actions waiting for the user's yes or no (in memory)
 │   ├── auth.py           — API key auth: X-API-Key header, FastAPI dependency injection
 │   ├── tools.py          — OS tools: open_app (allow-list), read_file + run_shell (confined to FILES_ROOT)
-│   └── routes.py         — Endpoints: GET /health (open), POST /chat and /approvals/{id} (auth required)
+│   └── routes.py         — Endpoints: GET /health (open), POST /chat, /chat/stream and /approvals/{id} (auth required)
 ├── .github/
 │   └── workflows/
 │       └── ci.yml        — GitHub Actions: runs pytest on push/PR to main (Python 3.12, Ubuntu + Windows)
 ├── evals/
 │   └── tool_calling.py   — checks which action a real Ollama model picks (manual, not in CI)
 └── tests/
-    ├── test_actions.py   — LLM tool calls, approvals and conversation memory, mocked LLM
+    ├── test_actions.py   — LLM tool calls, approvals, conversation memory and streaming, mocked LLM
     ├── test_tools.py     — app allow-list, injection rejection, path confinement
     ├── test_agent.py     — mocked OpenAI client, provider selection, local→cloud fallback, timeouts
     ├── test_auth.py      — 401 no key, 403 wrong key, 200 valid key, 500 unconfigured or example key
@@ -106,7 +106,7 @@ uvicorn backend.main:app --reload
 
 The API is available at `http://127.0.0.1:8000`. Open that address in a browser for the chat window. Interactive docs at `/docs`.
 
-The chat window asks once for your `API_KEY` and keeps it in that browser's local storage. **Change key** removes it. When Kora wants to open an app, the window shows Yes and No buttons.
+The chat window asks once for your `API_KEY` and keeps it in that browser's local storage. **Change key** removes it. When Kora wants to open an app, the window shows Yes and No buttons. Replies appear as they are written, and **Stop** ends one early.
 
 ## Run tests
 
@@ -144,6 +144,19 @@ curl -X POST http://127.0.0.1:8000/chat \
 ```
 
 **Continuing a conversation**: each LLM reply includes a `conversation_id`. Send it with the next message and Kora remembers what came before. Without it, or if the server no longer knows it, a new conversation starts and the reply has a new id.
+
+### POST /chat/stream
+Requires `X-API-Key` header. Takes `message` and `conversation_id`, and sends the reply while it is being written, as one JSON object per line. The chat window uses this.
+
+| `type` | Meaning |
+|---|---|
+| `status` | What Kora is doing, such as "Looking at your files…" |
+| `text` | The next piece of the reply |
+| `reset` | Discard the text so far; a new answer is starting |
+| `done` | Always last on success. Same fields as a `/chat` response, with the full reply |
+| `error` | Always last on failure, with `status` and `detail`. The HTTP status is still 200 |
+
+Ignore blank lines. Closing the connection stops the model, and the unfinished exchange is not remembered.
 
 ### POST /approvals/{id}
 Requires `X-API-Key` header. When the LLM wants to open an app, `/chat` does not open it. It returns an approval:
@@ -256,6 +269,7 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 - **Limited tool loop**: one message uses at most 3 model calls, and the last has no tools, so the model has to answer.
 - **Short conversation memory**: Ollama often gives models only 4096 tokens of context, so `memory.py` keeps the newest 10 turns, up to 4,000 characters in total. Up to 50 conversations are kept. Nothing is written to disk.
 - **The model learns each decision**: after Yes or No, the stored tool result is updated, so the model knows whether the app was really opened.
+- **Stopping a reply must stop the model**: Starlette leaves a streaming generator open after the client disconnects, so `_ReplyStream` in `routes.py` closes it. Otherwise the model keeps working and delays the next message.
 - **Approvals in memory**: simple, and a restart clears them. The server must run as a single process.
 - **Shell commands in Python**: a check is only reliable if nothing re-interprets the input afterwards. To add a command, write a function, register it in `_COMMANDS`, and pass every path through `safe_path`.
 - **One SDK for local and cloud**: Ollama exposes an OpenAI-compatible API, so the `openai` package is the client for both Ollama and the cloud API. Switching between them is only a `.env` change. In `auto` mode, fallback happens only on a connection error or a missing model (404). Other errors, such as a bad prompt, a rate limit or a slow reply, are returned as they are and don't silently switch providers. The Ollama client has retries turned off so the fallback happens quickly.
@@ -269,7 +283,7 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 - [x] Connect `/chat` to AI model using configuration from `.env` (Ollama, gemma3:4b)
 - [x] Restructure project: separate models, agent, routes, and tools
 - [x] Set up GitHub Actions CI pipeline
-- [x] Comprehensive test suite: 178 tests across tools, agent, API, and auth
+- [x] Comprehensive test suite: 188 tests across tools, agent, API, and auth
 - [x] Replace unrestricted shell execution with a safe command allow-list
 - [x] Harden `open_app`: reject shell metacharacters, verify apps on Windows
 - [x] Fix error handling: catch `TimeoutExpired`, `PermissionError`, `OSError` in routes
@@ -286,10 +300,11 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 - [x] Add a system prompt
 - [x] Add a simple web chat window with Yes/No approval buttons
 - [x] Add conversation memory
+- [x] Stream replies, with a Stop button
 
 ### Remaining
 - [ ] Remember conversations and facts after a restart
 - [ ] Add structured logging
 - [ ] Turn the web chat window into a desktop app
-- [ ] Add streaming responses for long-running assistant replies
+- [ ] Allow actions with a cloud model, once everything works locally (needs a decision on what may leave the computer)
 - [ ] Read and analyse documents, using RAG (last, after the other stages)

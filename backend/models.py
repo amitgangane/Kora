@@ -5,12 +5,15 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
-class ChatRequest(BaseModel):
+class MessageRequest(BaseModel):
     message: str = Field(min_length=1)
-    action: str | None = None
-    argument: str | None = None
     # From an earlier response, to continue that conversation.
     conversation_id: str | None = None
+
+
+class ChatRequest(MessageRequest):
+    action: str | None = None
+    argument: str | None = None
 
 
 class Approval(BaseModel):

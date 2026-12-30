@@ -1,5 +1,6 @@
 """Tests for actions requested by the LLM, and the approval step. LLM is mocked."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -9,10 +10,11 @@ import pytest
 from fastapi.testclient import TestClient
 from openai import BadRequestError
 
-from backend import approvals, memory
-from backend.agent import MAX_ROUNDS, chat
+from backend import approvals, memory, routes
+from backend.agent import MAX_ROUNDS, chat, stream_chat
 from backend.main import app
 from backend.memory import Turn
+from backend.models import MessageRequest
 
 client = TestClient(app)
 HEADERS = {"X-API-Key": "test-secret-key"}
@@ -338,3 +340,138 @@ def test_number_of_conversations_is_limited():
         memory.history(None)
     assert len(memory._conversations) == memory.MAX_CONVERSATIONS
     assert memory.history(first)[0] != first
+
+
+# --- streaming ---
+
+class _Stream:
+    """A streamed model response. Items are chunks, or an error to raise."""
+
+    def __init__(self, *items):
+        self.items = items
+        self.closed = False
+        self.response = httpx.Response(200, request=httpx.Request("POST", "http://test"))
+
+    def __iter__(self):
+        for item in self.items:
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    def close(self):
+        self.closed = True
+
+
+def _chunk(content="", *calls):
+    """calls are (id, name, arguments) parts."""
+    parts = [
+        SimpleNamespace(id=i, index=0, function=SimpleNamespace(name=n, arguments=a))
+        for i, n, a in calls
+    ]
+    delta = SimpleNamespace(content=content, tool_calls=parts or None)
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta)])
+
+
+def _stream(message, conversation_id=None) -> list[dict]:
+    body = {"message": message, "conversation_id": conversation_id}
+    response = client.post("/chat/stream", json=body, headers=HEADERS)
+    assert response.status_code == 200
+    return [json.loads(line) for line in response.text.splitlines() if line]
+
+
+def test_stream_sends_text_in_pieces(model):
+    model.side_effect = [_Stream(_chunk(), _chunk("Hel"), _chunk("lo"))]
+    *events, done = _stream("hi")
+    assert events == [{"type": "text", "text": "Hel"}, {"type": "text", "text": "lo"}]
+    assert (done["type"], done["reply"], done["approvals"]) == ("done", "Hello", [])
+
+
+def test_stream_and_chat_share_memory(model):
+    model.side_effect = [_Stream(_chunk("Hi Sam!")), _answer("Sam.")]
+    done = _stream("I'm Sam")[-1]
+    _say("my name?", done["conversation_id"])
+    assert _seen(model)[:2] == [("user", "I'm Sam"), ("assistant", "Hi Sam!")]
+
+
+def test_stream_runs_tool_then_answers(model, env):
+    (env / "a.txt").write_text("")
+    model.side_effect = [
+        _Stream(_chunk("Let me look."), _chunk("", ("1", "list_files", '{"path"')),
+                _chunk("", (None, None, ': "."}'))),
+        _Stream(_chunk("You have a.txt.")),
+    ]
+    events = _stream("files?")
+    assert [e["type"] for e in events] == ["text", "reset", "status", "text", "done"]
+    assert events[-1]["reply"] == "You have a.txt."
+    assert _tool_results(model) == ["a.txt\n"]
+
+
+def test_stream_asks_for_each_app(model):
+    # Both calls use index 0, as some servers do. The ids tell them apart.
+    model.side_effect = [_Stream(_chunk(
+        "", ("1", "open_app", '{"app_name": "calc"}'), ("2", "open_app", '{"app_name": "notepad"}')
+    ))]
+    [done] = _stream("open both")
+    assert [a["argument"] for a in done["approvals"]] == ["calc", "notepad"]
+    model.popen.assert_not_called()
+
+
+@pytest.mark.parametrize("error, status", [
+    (httpx.ReadTimeout("slow"), 504), (httpx.ReadError("gone"), 503),
+])
+def test_stream_failure_is_reported_and_not_remembered(model, error, status):
+    model.side_effect = [_Stream(_chunk("Hel"), error), _answer("ok")]
+    last = _stream("hi")[-1]
+    assert (last["type"], last["status"]) == ("error", status)
+    assert all(not c.turns for c in memory._conversations.values())
+
+
+def test_slow_stream_does_not_fall_back_to_cloud(model, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "auto")
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    monkeypatch.setenv("LLM_API_MODEL", "m")
+    model.side_effect = [_Stream(_chunk("Hel"), httpx.ReadTimeout("slow"))]
+    assert _stream("hi")[-1]["status"] == 504
+    assert model.call_count == 1
+
+
+def test_stopping_closes_the_model_stream(model):
+    stream = _Stream(_chunk("one"), _chunk("two"))
+    model.side_effect = [stream]
+    events = stream_chat("hi")
+    assert next(events).text == "one"
+    events.close()
+    assert stream.closed
+
+
+def test_disconnect_stops_the_model(model):
+    """Uses the response directly, because TestClient cannot disconnect midway."""
+    stream = _Stream(*[_chunk(f"{i} ") for i in range(10_000)])
+    model.side_effect = [stream]
+    sent = []
+
+    async def run():
+        disconnected = asyncio.Event()
+
+        async def receive():
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+            if len(sent) == 5:
+                disconnected.set()
+
+        response = routes.chat_stream(MessageRequest(message="hi"), "key")
+        scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+        await response(scope, receive, send)
+
+    asyncio.run(run())
+    assert stream.closed
+    assert len(sent) < 1000
+    assert all(not c.turns for c in memory._conversations.values())
+
+
+def test_stream_needs_api_key(model):
+    assert client.post("/chat/stream", json={"message": "hi"}).status_code == 401
+    model.assert_not_called()

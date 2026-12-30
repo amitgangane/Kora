@@ -15,6 +15,7 @@ cloud API gets no actions, so nothing about local files is sent to it.
 
 import json
 import os
+from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -52,6 +53,11 @@ MAX_ROUNDS = 3
 # Local models have a small context window, so long listings are cut.
 MAX_TOOL_CHARS = 2000
 
+TOOL_STATUS = {
+    "list_files": "Looking at your files…",
+    "get_date_time": "Checking the time…",
+}
+
 VALID_PROVIDERS = {"ollama", "api", "auto"}
 
 
@@ -64,6 +70,28 @@ class AgentReply:
     reply: str
     approvals: list[PendingAction] = field(default_factory=list)
     turn: Turn | None = None  # what to remember about this exchange
+
+
+@dataclass(frozen=True)
+class Event:
+    """Progress while a reply is being written.
+
+    kind is one of:
+    - "text": the next piece of the reply
+    - "status": what Kora is doing, to show while waiting
+    - "reset": drop the text so far, because a new answer is starting
+    - "thinking": nothing to show; lets the caller notice a closed connection
+    """
+
+    kind: str
+    text: str = ""
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: str
 
 
 @dataclass(frozen=True)
@@ -216,7 +244,50 @@ def _past_messages(turns: list[Turn], provider: Provider, use_tools: bool) -> li
     return messages
 
 
-def _complete(provider: Provider, message: str, turns: list[Turn]) -> AgentReply:
+def _ask(
+    client: OpenAI, stream: bool, **request
+) -> Generator[Event, None, tuple[str, list[ToolCall]]]:
+    """Make one model call. Yields text as it arrives, returns (text, tool calls)."""
+    if not stream:
+        answer = client.chat.completions.create(**request).choices[0].message
+        return answer.content or "", [
+            ToolCall(call.id, call.function.name, call.function.arguments)
+            for call in answer.tool_calls or []
+        ]
+
+    text: list[str] = []
+    calls: list[dict] = []
+    chunks = client.chat.completions.create(stream=True, **request)
+    try:
+        for chunk in chunks:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            for part in delta.tool_calls or []:
+                # A new id starts a new call. Later parts have no id and add to it.
+                if part.id or not calls:
+                    calls.append({"id": part.id or "", "name": "", "arguments": ""})
+                calls[-1]["name"] += part.function.name or ""
+                calls[-1]["arguments"] += part.function.arguments or ""
+            if delta.content:
+                text.append(delta.content)
+                yield Event("text", delta.content)
+            else:
+                yield Event("thinking")
+    except httpx.TimeoutException as exc:
+        # The SDK only translates errors raised before the first chunk.
+        raise APITimeoutError(request=chunks.response.request) from exc
+    except httpx.HTTPError as exc:
+        raise APIConnectionError(request=chunks.response.request) from exc
+    finally:
+        # Also runs when the user stops the reply, so the model stops working.
+        chunks.close()
+    return "".join(text), [ToolCall(**call) for call in calls]
+
+
+def _complete(
+    provider: Provider, message: str, turns: list[Turn], stream: bool
+) -> Generator[Event, None, AgentReply]:
     client = get_client(provider)
     use_tools = provider.name == "ollama"
     # Messages of this exchange. They are remembered once it is answered.
@@ -235,60 +306,64 @@ def _complete(provider: Provider, message: str, turns: list[Turn]) -> AgentReply
     for remaining in reversed(range(MAX_ROUNDS)):
         extra = {"tools": tool_definitions()} if use_tools and remaining else {}
         try:
-            response = client.chat.completions.create(
-                model=provider.model, messages=build(), **extra
+            text, calls = yield from _ask(
+                client, stream, model=provider.model, messages=build(), **extra
             )
         except BadRequestError as exc:
             if not extra or "does not support tools" not in str(exc):
                 raise
             # A model without tool support can still chat.
             use_tools = False
-            response = client.chat.completions.create(model=provider.model, messages=build())
+            text, calls = yield from _ask(
+                client, stream, model=provider.model, messages=build()
+            )
 
-        answer = response.choices[0].message
-        calls = answer.tool_calls if use_tools and remaining else None
-        if not calls:
+        if not (calls and use_tools and remaining):
             break
+        if text:
+            yield Event("reset")
 
         new.append({
             "role": "assistant",
-            "content": answer.content or "",
+            "content": text,
             "tool_calls": [
                 {
                     "id": call.id,
                     "type": "function",
-                    "function": {"name": call.function.name, "arguments": call.function.arguments},
+                    "function": {"name": call.name, "arguments": call.arguments},
                 }
                 for call in calls
             ],
         })
         waiting = len(pending)
         for call in calls:
+            if call.name in TOOL_STATUS:
+                yield Event("status", TOOL_STATUS[call.name])
             result = {"role": "tool", "tool_call_id": call.id, "content": ""}
-            result["content"] = _run_tool(
-                call.function.name, call.function.arguments, pending, result
-            )
+            result["content"] = _run_tool(call.name, call.arguments, pending, result)
             new.append(result)
         # Only approvals were requested: ask the user now, without another
         # slow model call.
         if len(pending) - waiting == len(calls):
             return AgentReply(_approval_question(pending), pending, Turn(provider.name, new))
 
-    reply = answer.content or ""
+    reply = text
     new.append({"role": "assistant", "content": reply})
     if pending:
         reply = f"{reply}\n\n{_approval_question(pending)}".strip()
     return AgentReply(reply, pending, Turn(provider.name, new))
 
 
-def chat(message: str, turns: list[Turn] | None = None) -> AgentReply:
-    """Answer a message, given the earlier turns of the conversation."""
+def _answer(
+    message: str, turns: list[Turn] | None, stream: bool
+) -> Generator[Event, None, AgentReply]:
+    """Try each provider in order. Yields progress, returns the final reply."""
     providers = get_providers()
     failures: list[str] = []
 
     for provider in providers:
         try:
-            return _complete(provider, message, turns or [])
+            return (yield from _complete(provider, message, turns or [], stream))
         except (APIConnectionError, NotFoundError) as exc:
             # APITimeoutError is a connection error too. If we did connect, the
             # model is just slow: don't resend the message to another provider.
@@ -298,5 +373,22 @@ def chat(message: str, turns: list[Turn] | None = None) -> AgentReply:
                 raise
             # Unreachable server or missing model: try the next provider.
             failures.append(f"{provider.name}: {exc}")
+            yield Event("reset")
 
     raise LLMUnavailableError("no LLM provider available (" + "; ".join(failures) + ")")
+
+
+def chat(message: str, turns: list[Turn] | None = None) -> AgentReply:
+    """Answer a message, given the earlier turns of the conversation."""
+    events = _answer(message, turns, stream=False)
+    while True:
+        try:
+            next(events)
+        except StopIteration as done:
+            return done.value
+
+
+def stream_chat(message: str, turns: list[Turn] | None = None) -> Iterator[Event | AgentReply]:
+    """Like chat, but yields Events while working. The AgentReply comes last."""
+    reply = yield from _answer(message, turns, stream=True)
+    yield reply

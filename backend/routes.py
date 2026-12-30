@@ -1,14 +1,23 @@
 """HTTP route definitions."""
 
+import json
+from collections.abc import Generator
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from openai import APIError, APITimeoutError
 
 from backend import approvals, memory
-from backend.agent import LLMUnavailableError, chat as agent_chat
+from backend.agent import AgentReply, LLMUnavailableError, chat as agent_chat, stream_chat
 from backend.auth import require_api_key
-from backend.models import Approval, ApprovalDecision, ChatRequest, ChatResponse
+from backend.models import (
+    Approval,
+    ApprovalDecision,
+    ChatRequest,
+    ChatResponse,
+    MessageRequest,
+)
 from backend.tools import open_app, read_file, run_shell
 
 router = APIRouter()
@@ -34,34 +43,93 @@ def _run_action(action: str, argument: str) -> Any:
     raise HTTPException(status_code=400, detail=f"unknown action: {action}")
 
 
+class _ReplyStream(StreamingResponse):
+    """Streams lines, and stops the model as soon as the client disconnects."""
+
+    def __init__(self, lines: Generator[str, None, None]) -> None:
+        super().__init__(
+            lines, media_type="application/x-ndjson", headers={"Cache-Control": "no-store"}
+        )
+        self._lines = lines
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # Starlette leaves the generator open after a disconnect, and the
+            # model would keep writing a reply that nobody reads.
+            self._lines.close()
+
+
+def _llm_error(exc: Exception) -> tuple[int, str]:
+    """HTTP status and message for a failed LLM request."""
+    if isinstance(exc, LLMUnavailableError):
+        return 503, str(exc)
+    if isinstance(exc, APITimeoutError):
+        return 504, "LLM provider timed out"
+    return 502, f"LLM provider error: {exc}"
+
+
+def _finish(conversation_id: str, answer: AgentReply) -> ChatResponse:
+    """Remember the exchange and build the response."""
+    if answer.turn:
+        memory.remember(conversation_id, answer.turn)
+    return ChatResponse(
+        reply=answer.reply,
+        conversation_id=conversation_id,
+        approvals=[
+            Approval(id=item.id, action=item.action, argument=item.argument)
+            for item in answer.approvals
+        ],
+    )
+
+
 @router.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest, _key: str = Depends(require_api_key)) -> ChatResponse:
     if not request.action:
         conversation_id, turns = memory.history(request.conversation_id)
         try:
             answer = agent_chat(request.message, turns)
-        except LLMUnavailableError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except APITimeoutError as exc:
-            raise HTTPException(status_code=504, detail="LLM provider timed out") from exc
-        except APIError as exc:
-            raise HTTPException(status_code=502, detail=f"LLM provider error: {exc}") from exc
-        if answer.turn:
-            memory.remember(conversation_id, answer.turn)
-        return ChatResponse(
-            reply=answer.reply,
-            conversation_id=conversation_id,
-            approvals=[
-                Approval(id=item.id, action=item.action, argument=item.argument)
-                for item in answer.approvals
-            ],
-        )
+        except (LLMUnavailableError, APIError) as exc:
+            status, detail = _llm_error(exc)
+            raise HTTPException(status_code=status, detail=detail) from exc
+        return _finish(conversation_id, answer)
 
     if not request.argument:
         raise HTTPException(status_code=400, detail="argument is required for an action")
 
     result = _run_action(request.action, request.argument)
     return ChatResponse(reply=f"Completed {request.action}", result=result)
+
+
+@router.post("/chat/stream")
+def chat_stream(
+    request: MessageRequest, _key: str = Depends(require_api_key)
+) -> StreamingResponse:
+    """Like /chat for plain messages, but sends the reply while it is written.
+
+    The body is one JSON object per line: "status", "text" and "reset" events,
+    then one "done" (a ChatResponse) or "error". Blank lines can be ignored.
+    """
+
+    def lines() -> Generator[str, None, None]:
+        conversation_id, turns = memory.history(request.conversation_id)
+        try:
+            for item in stream_chat(request.message, turns):
+                if isinstance(item, AgentReply):
+                    done = _finish(conversation_id, item).model_dump()
+                    yield json.dumps({"type": "done", **done}) + "\n"
+                elif item.kind == "thinking":
+                    # Sending something is how a closed connection is noticed.
+                    yield "\n"
+                else:
+                    yield json.dumps({"type": item.kind, "text": item.text}) + "\n"
+        except (LLMUnavailableError, APIError) as exc:
+            # The response has already started, so its status is still 200.
+            status, detail = _llm_error(exc)
+            yield json.dumps({"type": "error", "status": status, "detail": detail}) + "\n"
+
+    return _ReplyStream(lines())
 
 
 @router.post("/approvals/{approval_id}", response_model=ChatResponse)
