@@ -22,19 +22,22 @@ _Last updated: 2026-12-30_
 
 ### Next steps
 
-- [ ] Set a real `API_KEY` in `.env` (example values are now refused)
+- [x] Set a real `API_KEY` in `.env` (example values are now refused)
 - [ ] Push and confirm CI passes on both Ubuntu and Windows
-- [ ] Try one real chat with Ollama and one with the cloud fallback (tests use simulated models)
-- [ ] Test whether the local model can call tools reliably; choose another if not
+- [x] Try one real chat with Ollama
+- [ ] Try the cloud fallback with a real provider (optional, tests use a simulated one)
+- [ ] Test how reliably `qwen3:4b` calls tools (Ollama lists `gemma3:4b` as not supporting them)
 - [ ] Plan stages 2 and 3 together, so approval exists before the LLM can act
 
 ## Work log
 
 Newest first.
 
-### 2026-12-30: Progress log
+### 2026-12-30: Progress log and first real chat
 
 - Added this file.
+- Ran the first real chat with Ollama and `gemma3:4b`. Login, file reading, `ls` and the blocked cases also worked on the live server.
+- Made `.env` take priority over variables already set in the terminal.
 
 ### 2026-12-29: Security and reliability fixes
 
@@ -59,6 +62,13 @@ Newest first.
 ## Problems we faced
 
 Newest first.
+
+### The server kept using the old API key (2026-12-30)
+
+- **What happened:** after a new `API_KEY` was saved in `.env`, the server still said it was the example value.
+- **Why:** the VS Code terminal still held the old key, most likely loaded from `.env` when it opened (`python.terminal.useEnvFile`). `load_dotenv()` does not replace variables that already exist.
+- **Solution:** `load_dotenv(override=True)` in `main.py`, so `.env` always wins.
+- **Lesson:** when a setting seems ignored, check whether an environment variable is overriding the file.
 
 ### `shell` could still read protected files on Windows (2026-12-29)
 

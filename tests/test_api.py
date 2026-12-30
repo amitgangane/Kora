@@ -1,11 +1,13 @@
 """Tests for the FastAPI endpoints — full HTTP layer, mocked LLM."""
 
+import importlib
 from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
 from openai import APITimeoutError, InternalServerError
 
+import backend.main
 from backend.agent import LLMUnavailableError
 from backend.main import app
 
@@ -176,3 +178,12 @@ def test_chat_llm_timeout_returns_504():
         response = client.post("/chat", json={"message": "hi"}, headers=HEADERS)
     assert response.status_code == 504
     assert "timed out" in response.json()["detail"]
+
+
+# --- startup ---
+
+def test_env_file_overrides_existing_variables():
+    """A stale API_KEY in the terminal must not win over .env."""
+    with patch("dotenv.load_dotenv") as mock_load:
+        importlib.reload(backend.main)
+    mock_load.assert_called_once_with(override=True)

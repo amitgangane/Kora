@@ -77,6 +77,8 @@ FILES_ROOT=~/Documents/kora-files
 ALLOWED_APPS=notepad,calc,code
 ```
 
+Values in `.env` replace variables already set in the terminal. Restart the server after editing it.
+
 - `API_KEY`: needed for the `/chat` endpoint. Requests without a valid `X-API-Key` header are rejected. This is Kora's own key, not the LLM provider's. The example values `change-me` and `dev-secret-key-change-me` are refused. Generate a key with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 - `LLM_PROVIDER`:
   - `ollama`: local model only.
@@ -232,7 +234,7 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 - [x] Connect `/chat` to AI model using configuration from `.env` (Ollama, gemma3:4b)
 - [x] Restructure project: separate models, agent, routes, and tools
 - [x] Set up GitHub Actions CI pipeline
-- [x] Comprehensive test suite: 138 tests across tools, agent, API, and auth
+- [x] Comprehensive test suite: 139 tests across tools, agent, API, and auth
 - [x] Replace unrestricted shell execution with a safe command allow-list
 - [x] Harden `open_app`: reject shell metacharacters, verify apps on Windows
 - [x] Fix error handling: catch `TimeoutExpired`, `PermissionError`, `OSError` in routes
