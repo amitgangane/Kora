@@ -2,6 +2,7 @@
 
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import app
@@ -57,6 +58,16 @@ def test_chat_no_api_key_configured_returns_500():
         )
     assert response.status_code == 500
     assert "not configured" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("placeholder", ["change-me", "dev-secret-key-change-me"])
+def test_chat_placeholder_api_key_rejected(placeholder):
+    with patch("backend.auth.os.getenv", return_value=placeholder):
+        response = client.post(
+            "/chat", json={"message": "hi"}, headers={"X-API-Key": placeholder}
+        )
+    assert response.status_code == 500
+    assert "example value" in response.json()["detail"]
 
 
 def test_health_needs_no_key():

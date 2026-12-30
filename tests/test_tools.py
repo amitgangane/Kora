@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from backend.tools import open_app, read_file, run_shell, SHELL_ALLOW_LIST
+from backend.tools import SHELL_ALLOW_LIST, open_app, read_file, run_shell
 
 
 # --- open_app: validation ---
@@ -34,12 +34,39 @@ def test_open_app_rejects_shell_metacharacters(bad_name):
         open_app(bad_name)
 
 
+# --- open_app: allow-list ---
+
+@pytest.fixture
+def allow(monkeypatch):
+    """Set ALLOWED_APPS for the test."""
+    return lambda names: monkeypatch.setenv("ALLOWED_APPS", names)
+
+
+@pytest.mark.parametrize("name", ["powershell", "cmd", "C:\\tools\\notepad", "../notepad"])
+@patch("backend.tools.subprocess.Popen")
+def test_open_app_not_in_allow_list(mock_popen, name, monkeypatch):
+    monkeypatch.delenv("ALLOWED_APPS", raising=False)
+    with pytest.raises(PermissionError, match="app not allowed"):
+        open_app(name)
+    mock_popen.assert_not_called()
+
+
+@patch("backend.tools.subprocess.Popen")
+@patch("backend.tools.platform.system", return_value="Linux")
+def test_open_app_allow_list_from_env(mock_system, mock_popen, allow):
+    allow("Code, vlc")
+    assert open_app("code")["status"] == "launch_requested"
+    with pytest.raises(PermissionError):
+        open_app("firefox")  # a default, but the setting replaces the defaults
+
+
 # --- open_app: platform commands (mocked) ---
 
 @patch("backend.tools.subprocess.Popen")
 @patch("backend.tools.shutil.which", return_value="C:\\Windows\\notepad.exe")
 @patch("backend.tools.platform.system", return_value="Windows")
-def test_open_app_windows_uses_resolved_path(mock_sys, mock_which, mock_popen):
+def test_open_app_windows_uses_resolved_path(mock_sys, mock_which, mock_popen, allow):
+    allow("notepad")
     result = open_app("notepad")
     mock_which.assert_called_once_with("notepad")
     mock_popen.assert_called_once_with(
@@ -53,15 +80,16 @@ def test_open_app_windows_uses_resolved_path(mock_sys, mock_which, mock_popen):
 
 @patch("backend.tools.shutil.which", return_value=None)
 @patch("backend.tools.platform.system", return_value="Windows")
-def test_open_app_windows_missing_app(mock_sys, mock_which):
-    result = open_app("fakexyz")
-    assert result["status"] == "error"
-    assert "not found" in result["message"]
+def test_open_app_windows_missing_app(mock_sys, mock_which, allow):
+    allow("fakexyz")
+    with pytest.raises(FileNotFoundError, match="app not found"):
+        open_app("fakexyz")
 
 
 @patch("backend.tools.subprocess.Popen")
 @patch("backend.tools.platform.system", return_value="Darwin")
-def test_open_app_macos_command(mock_system, mock_popen):
+def test_open_app_macos_command(mock_system, mock_popen, allow):
+    allow("safari")
     result = open_app("Safari")
     mock_popen.assert_called_once_with(
         ["open", "-a", "Safari"],
@@ -74,7 +102,8 @@ def test_open_app_macos_command(mock_system, mock_popen):
 
 @patch("backend.tools.subprocess.Popen")
 @patch("backend.tools.platform.system", return_value="Linux")
-def test_open_app_linux_command(mock_system, mock_popen):
+def test_open_app_linux_command(mock_system, mock_popen, allow):
+    allow("firefox")
     result = open_app("firefox")
     mock_popen.assert_called_once_with(
         ["firefox"],
@@ -86,18 +115,18 @@ def test_open_app_linux_command(mock_system, mock_popen):
 
 
 @patch("backend.tools.platform.system", return_value="FreeBSD")
-def test_open_app_unsupported_os(mock_system):
+def test_open_app_unsupported_os(mock_system, allow):
+    allow("anything")
     with pytest.raises(OSError, match="Unsupported"):
         open_app("anything")
 
 
 @patch("backend.tools.subprocess.Popen", side_effect=OSError("not found"))
 @patch("backend.tools.platform.system", return_value="Linux")
-def test_open_app_oserror_returns_error(mock_system, mock_popen):
-    result = open_app("badapp")
-    assert result["status"] == "error"
-    assert result["app"] == "badapp"
-    assert "not found" in result["message"]
+def test_open_app_launch_failure_raises(mock_system, mock_popen, allow):
+    allow("badapp")
+    with pytest.raises(OSError, match="not found"):
+        open_app("badapp")
 
 
 # --- read_file ---
@@ -130,6 +159,12 @@ def test_read_file_respects_max_chars(root):
     assert len(read_file("big.txt", max_chars=10)) == 10
 
 
+def test_read_file_does_not_load_whole_file(root):
+    # The invalid byte is far past max_chars, so it only fails if all is read.
+    (root / "big.txt").write_bytes(b"a" * 1_000_000 + b"\xff")
+    assert read_file("big.txt", max_chars=10) == "a" * 10
+
+
 def test_read_file_directory_raises(root):
     (root / "sub").mkdir()
     with pytest.raises(FileNotFoundError):
@@ -160,7 +195,12 @@ def test_read_file_protected_folders_denied(root, folder):
 def test_read_file_symlink_escape_denied(root, tmp_path_factory):
     outside = tmp_path_factory.mktemp("outside") / "secret.txt"
     outside.write_text("secret")
-    (root / "link.txt").symlink_to(outside)
+    try:
+        (root / "link.txt").symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("creating symlinks needs Developer Mode or admin on Windows")
+        raise
     with pytest.raises(PermissionError, match="outside"):
         read_file("link.txt")
 
@@ -220,20 +260,14 @@ def test_run_shell_rejects_injection(injection):
         run_shell(injection)
 
 
-@patch("backend.tools.subprocess.run")
-def test_run_shell_never_uses_a_shell_on_posix(mock_run, root):
-    with patch("backend.tools.platform.system", return_value="Linux"):
-        run_shell("echo hi there")
-    args, kwargs = mock_run.call_args
-    assert args[0] == ["echo", "hi", "there"]
-    assert kwargs["shell"] is False
-
-
-@patch("backend.tools.subprocess.run")
-def test_run_shell_windows_runs_builtins_via_cmd(mock_run, root):
-    with patch("backend.tools.platform.system", return_value="Windows"):
-        run_shell("dir /b")
-    assert mock_run.call_args.args[0] == ["cmd", "/c", "dir", "/b"]
+@pytest.mark.parametrize("system", ["Windows", "Linux"])
+def test_run_shell_never_starts_a_process(root, system):
+    (root / "a.txt").write_text("x")
+    with patch("backend.tools.platform.system", return_value=system), \
+         patch("subprocess.Popen", side_effect=AssertionError("started a process")):
+        for command in ("echo hi", "date", "whoami", "hostname", "pwd",
+                        "ls -la", "dir /b", "cat a.txt", "type a.txt"):
+            assert run_shell(command)["returncode"] == 0, command
 
 
 def test_run_shell_cat_inside_root(root):
@@ -253,7 +287,10 @@ def test_run_shell_captures_stderr(root):
     assert "missing_dir" in result["stderr"]
 
 
-@pytest.mark.parametrize("command", ["cat /etc/passwd", "cat ../x", "ls /"])
+@pytest.mark.parametrize("command", [
+    "cat /etc/passwd", "cat ../x", "ls /", "dir /", "type /etc/passwd",
+    "cat /c/Users", "ls -a ..", "dir /b ..",
+])
 def test_run_shell_path_outside_root_denied(root, command):
     with pytest.raises(PermissionError, match="outside"):
         run_shell(command)
@@ -268,3 +305,62 @@ def test_run_shell_cat_env_denied(root):
 def test_run_shell_allow_list_has_safe_commands():
     dangerous = {"rm", "del", "shutdown", "kill", "sudo", "powershell", "cmd", "curl", "wget"}
     assert SHELL_ALLOW_LIST.isdisjoint(dangerous)
+
+
+@pytest.mark.parametrize("separator", [",", "=", " "])
+@pytest.mark.parametrize("command", ["type", "cat"])
+def test_run_shell_separator_cannot_reach_secret(root, command, separator):
+    """cmd used to split "a.txt,.env" into two files after the path check."""
+    (root / "a.txt").write_text("ok")
+    (root / ".env").write_text("API_KEY=secret")
+    try:
+        result = run_shell(f"{command} a.txt{separator}.env")
+    except PermissionError:
+        return
+    assert result["returncode"] == 1
+    assert result["stdout"] == ""
+
+
+@pytest.mark.parametrize("command", ["type a.txt,..\\outside.txt", "type a.txt,../outside.txt"])
+def test_run_shell_separator_cannot_leave_root(tmp_path, monkeypatch, command):
+    root = tmp_path / "root"
+    root.mkdir()
+    monkeypatch.setenv("FILES_ROOT", str(root))
+    (root / "a.txt").write_text("ok")
+    (tmp_path / "outside.txt").write_text("secret")
+    result = run_shell(command)
+    assert result["returncode"] == 1
+    assert result["stdout"] == ""
+
+
+@pytest.mark.parametrize("command", [
+    "date -f notes.txt", "date --file=notes.txt", "hostname -F notes.txt", "whoami x", "pwd x",
+])
+def test_run_shell_no_argument_commands_reject_arguments(root, command):
+    with pytest.raises(ValueError, match="takes no arguments"):
+        run_shell(command)
+
+
+def test_run_shell_unsupported_option_rejected(root):
+    with pytest.raises(ValueError, match="unsupported option"):
+        run_shell("ls -R")
+
+
+def test_run_shell_cat_needs_a_path(root):
+    with pytest.raises(ValueError, match="needs a file path"):
+        run_shell("cat")
+
+
+def test_run_shell_ls_hides_dotfiles_unless_asked(root):
+    (root / ".hidden").write_text("")
+    (root / "shown.txt").write_text("")
+    assert run_shell("ls")["stdout"] == "shown.txt\n"
+    assert run_shell("ls -a")["stdout"] == ".hidden\nshown.txt\n"
+    assert run_shell("dir /a")["stdout"] == ".hidden\nshown.txt\n"
+
+
+def test_run_shell_ls_multiple_targets(root):
+    for name in ("one", "two"):
+        (root / name).mkdir()
+        (root / name / f"{name}.txt").write_text("")
+    assert run_shell("ls one two")["stdout"] == "one:\none.txt\n\ntwo:\ntwo.txt\n"

@@ -4,9 +4,9 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
-from openai import APIConnectionError, NotFoundError
+from openai import APIConnectionError, APITimeoutError, NotFoundError
 
-from backend.agent import LLMUnavailableError, chat, get_providers
+from backend.agent import LLMUnavailableError, chat, get_client, get_providers
 
 _REQUEST = httpx.Request("POST", "http://test/v1/chat/completions")
 
@@ -35,9 +35,16 @@ def _not_found_error() -> NotFoundError:
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
-    for key in ("LLM_PROVIDER", "MODEL", "OLLAMA_BASE_URL",
+    for key in ("LLM_PROVIDER", "LLM_TIMEOUT", "MODEL", "OLLAMA_BASE_URL",
                 "LLM_API_KEY", "LLM_API_MODEL", "LLM_API_BASE_URL"):
         monkeypatch.delenv(key, raising=False)
+
+
+def _timeout_error(cause: Exception) -> APITimeoutError:
+    """A timeout as the SDK raises it, with the httpx error as its cause."""
+    error = APITimeoutError(request=_REQUEST)
+    error.__cause__ = cause
+    return error
 
 
 def _set(monkeypatch, env: dict[str, str]) -> None:
@@ -153,7 +160,11 @@ def _clients_by_provider(local: Exception | str):
     return factory, clients
 
 
-@pytest.mark.parametrize("error", [_connection_error(), _not_found_error()])
+@pytest.mark.parametrize("error", [
+    _connection_error(),
+    _not_found_error(),
+    _timeout_error(httpx.ConnectTimeout("no route")),
+])
 def test_auto_falls_back_to_cloud(monkeypatch, error):
     _set(monkeypatch, {"LLM_PROVIDER": "auto", **CLOUD_ENV})
     factory, clients = _clients_by_provider(error)
@@ -177,3 +188,31 @@ def test_all_providers_down_raises(monkeypatch):
         mock_get.return_value.chat.completions.create.side_effect = _connection_error()
         with pytest.raises(LLMUnavailableError, match="no LLM provider available"):
             chat("hi")
+
+
+# --- timeout ---
+
+def test_slow_local_model_does_not_fall_back(monkeypatch):
+    """A slow reply must not send the message to the cloud."""
+    _set(monkeypatch, {"LLM_PROVIDER": "auto", **CLOUD_ENV})
+    factory, clients = _clients_by_provider(_timeout_error(httpx.ReadTimeout("slow")))
+    with patch("backend.agent.get_client", side_effect=factory):
+        with pytest.raises(APITimeoutError):
+            chat("hi")
+    assert "api" not in clients
+
+
+@pytest.mark.parametrize("value, expected", [(None, 120), ("", 120), ("30", 30)])
+def test_client_timeout(monkeypatch, value, expected):
+    if value is not None:
+        monkeypatch.setenv("LLM_TIMEOUT", value)
+    timeout = get_client(get_providers()[0]).timeout
+    assert timeout.read == expected
+    assert timeout.connect == 5
+
+
+@pytest.mark.parametrize("value", ["soon", "0", "-1", "nan", "inf"])
+def test_invalid_timeout_raises(monkeypatch, value):
+    monkeypatch.setenv("LLM_TIMEOUT", value)
+    with pytest.raises(LLMUnavailableError, match="invalid LLM_TIMEOUT"):
+        chat("hi")

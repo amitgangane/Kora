@@ -12,7 +12,11 @@ LLM_PROVIDER picks which one to use:
 import os
 from dataclasses import dataclass
 
-from openai import APIConnectionError, NotFoundError, OpenAI
+import httpx
+from openai import APIConnectionError, APITimeoutError, NotFoundError, OpenAI
+
+DEFAULT_TIMEOUT_SECONDS = 120.0
+CONNECT_TIMEOUT_SECONDS = 5.0
 
 VALID_PROVIDERS = {"ollama", "api", "auto"}
 
@@ -77,11 +81,24 @@ def get_providers() -> list[Provider]:
     return providers
 
 
+def get_timeout() -> httpx.Timeout:
+    """Per-attempt limit on waiting for the model (LLM_TIMEOUT, in seconds)."""
+    raw = os.getenv("LLM_TIMEOUT") or DEFAULT_TIMEOUT_SECONDS
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = 0.0
+    if not 0 < seconds < float("inf"):
+        raise LLMUnavailableError(f"invalid LLM_TIMEOUT: {raw}. Use a number of seconds above 0")
+    return httpx.Timeout(seconds, connect=min(seconds, CONNECT_TIMEOUT_SECONDS))
+
+
 def get_client(provider: Provider) -> OpenAI:
     return OpenAI(
         base_url=provider.base_url,
         api_key=provider.api_key,
         max_retries=provider.max_retries,
+        timeout=get_timeout(),
     )
 
 
@@ -102,6 +119,12 @@ def chat(message: str) -> str:
         try:
             return _complete(provider, message)
         except (APIConnectionError, NotFoundError) as exc:
+            # APITimeoutError is a connection error too. If we did connect, the
+            # model is just slow: don't resend the message to another provider.
+            if isinstance(exc, APITimeoutError) and not isinstance(
+                exc.__cause__, httpx.ConnectTimeout
+            ):
+                raise
             # Unreachable server or missing model: try the next provider.
             failures.append(f"{provider.name}: {exc}")
 
