@@ -21,6 +21,7 @@ def _mock_completion(content: str) -> MagicMock:
     """Build a fake OpenAI ChatCompletion response."""
     mock = MagicMock()
     mock.choices[0].message.content = content
+    mock.choices[0].message.tool_calls = None
     return mock
 
 
@@ -57,7 +58,7 @@ def _set(monkeypatch, env: dict[str, str]) -> None:
 def test_chat_returns_model_response():
     with patch("backend.agent.get_client") as mock_get:
         mock_get.return_value.chat.completions.create.return_value = _mock_completion("Hi there!")
-        assert chat("hello") == "Hi there!"
+        assert chat("hello").reply == "Hi there!"
 
 
 def test_chat_sends_user_message():
@@ -66,7 +67,7 @@ def test_chat_sends_user_message():
         create.return_value = _mock_completion("ok")
         chat("what is 2+2")
 
-    assert create.call_args.kwargs["messages"] == [{"role": "user", "content": "what is 2+2"}]
+    assert create.call_args.kwargs["messages"][1:] == [{"role": "user", "content": "what is 2+2"}]
 
 
 def test_chat_uses_model_from_env(monkeypatch):
@@ -82,7 +83,7 @@ def test_chat_uses_model_from_env(monkeypatch):
 def test_chat_none_content_returns_empty_string():
     with patch("backend.agent.get_client") as mock_get:
         mock_get.return_value.chat.completions.create.return_value = _mock_completion(None)
-        assert chat("hi") == ""
+        assert chat("hi").reply == ""
 
 
 # --- provider selection ---
@@ -169,7 +170,7 @@ def test_auto_falls_back_to_cloud(monkeypatch, error):
     _set(monkeypatch, {"LLM_PROVIDER": "auto", **CLOUD_ENV})
     factory, clients = _clients_by_provider(error)
     with patch("backend.agent.get_client", side_effect=factory):
-        assert chat("hi") == "from cloud"
+        assert chat("hi").reply == "from cloud"
 
     assert clients["api"].chat.completions.create.call_args.kwargs["model"] == "cloud-model"
 
@@ -178,7 +179,7 @@ def test_auto_prefers_local_when_available(monkeypatch):
     _set(monkeypatch, {"LLM_PROVIDER": "auto", **CLOUD_ENV})
     factory, clients = _clients_by_provider("from local")
     with patch("backend.agent.get_client", side_effect=factory):
-        assert chat("hi") == "from local"
+        assert chat("hi").reply == "from local"
     assert "api" not in clients
 
 

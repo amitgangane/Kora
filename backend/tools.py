@@ -19,9 +19,9 @@ _SHELL_UNSAFE_PATTERN = re.compile(r"[&|;<>`$(){}!\"'%^*?\[\]~\r\n]")
 
 # Apps open_app may launch when ALLOWED_APPS is not set.
 DEFAULT_ALLOWED_APPS = {
-    "notepad", "calc", "mspaint", "explorer",  # Windows
-    "calculator", "textedit", "safari",  # macOS
-    "firefox", "gedit", "gnome-calculator",  # Linux
+    "Windows": {"notepad", "calc", "mspaint", "explorer"},
+    "Darwin": {"calculator", "textedit", "safari"},
+    "Linux": {"firefox", "gedit", "gnome-calculator"},
 }
 
 MAX_READ_CHARS = 100_000
@@ -61,11 +61,11 @@ def allowed_apps() -> set[str]:
         for name in (os.getenv("ALLOWED_APPS") or "").split(",")
         if name.strip()
     }
-    return configured or DEFAULT_ALLOWED_APPS
+    return configured or DEFAULT_ALLOWED_APPS.get(platform.system(), set())
 
 
-def open_app(app_name: str) -> dict[str, str]:
-    """Launch an allowed app. Raises if it is refused, missing or fails to start."""
+def check_app(app_name: str) -> str:
+    """Return the cleaned app name, or raise if open_app would refuse it."""
     app_name = app_name.strip()
     if not app_name:
         raise ValueError("App name cannot be empty")
@@ -79,7 +79,12 @@ def open_app(app_name: str) -> dict[str, str]:
             f"app not allowed: {app_name}. Permitted: {', '.join(sorted(allowed))}. "
             "Set ALLOWED_APPS to change this."
         )
+    return app_name
 
+
+def open_app(app_name: str) -> dict[str, str]:
+    """Launch an allowed app. Raises if it is refused, missing or fails to start."""
+    app_name = check_app(app_name)
     system = platform.system()
 
     if system == "Windows":
@@ -199,6 +204,13 @@ def _ls(name: str, args: list[str]) -> str:
         listing = "".join(_list_entry(entry, long) + "\n" for entry in entries)
         sections.append(f"{target}:\n{listing}" if len(paths) > 1 else listing)
     return "\n".join(sections)
+
+
+def list_files(path: str = ".") -> str:
+    """List a folder inside FILES_ROOT, without hidden files."""
+    folder = path.strip()
+    # Models often write "/" for the top folder.
+    return _ls("ls", ["." if folder in {"", "/"} else folder])
 
 
 _COMMANDS = {

@@ -5,6 +5,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.agent import AgentReply
 from backend.main import app
 
 client = TestClient(app)
@@ -39,7 +40,7 @@ def test_chat_wrong_key_returns_403():
 
 def test_chat_correct_key_passes():
     with patch("backend.auth.os.getenv", side_effect=_env), \
-         patch("backend.routes.agent_chat", return_value="hello"):
+         patch("backend.routes.agent_chat", return_value=AgentReply("hello")):
         response = client.post(
             "/chat",
             json={"message": "hi"},

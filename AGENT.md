@@ -2,7 +2,7 @@
 
 A local desktop AI assistant with a FastAPI backend. By default it runs entirely on-device using Ollama. When a local model is not available, it can use any OpenAI-compatible cloud API instead (see `LLM_PROVIDER`). The backend exposes a REST API that routes chat messages to a local LLM and handles OS actions (open apps, read files, run shell commands).
 
-The LLM and the OS actions are separate paths. A request with an `action` runs that tool directly and never reaches the LLM; a request without one goes to the LLM, which cannot call tools. Each message is sent on its own, with no system prompt or conversation history.
+There are two ways to run an action. A client can name one directly with `action`, which skips the LLM. Or the user can ask in plain words, and the local LLM requests the action. The LLM can list files and get the date and time straight away, but opening an app always waits for the user's approval. It cannot read file contents; that is planned for later. Each message is still sent on its own, with no conversation history.
 
 ## Project structure
 
@@ -14,15 +14,20 @@ Kora/
 ├── requirements.txt      — Python dependencies (fastapi, uvicorn, pydantic, openai, python-dotenv)
 ├── backend/
 │   ├── main.py           — FastAPI app init, loads .env, mounts router
-│   ├── models.py         — Pydantic schemas: ChatRequest, ChatResponse
-│   ├── agent.py          — LLM client: Ollama, cloud API, or auto fallback (OpenAI SDK)
+│   ├── models.py         — Pydantic schemas: ChatRequest, ChatResponse, Approval
+│   ├── agent.py          — LLM client: Ollama, cloud API, or auto fallback; tool calling (OpenAI SDK)
+│   ├── static/           — chat window (index.html, app.js, style.css), served at /
+│   ├── approvals.py      — actions waiting for the user's yes or no (in memory)
 │   ├── auth.py           — API key auth: X-API-Key header, FastAPI dependency injection
 │   ├── tools.py          — OS tools: open_app (allow-list), read_file + run_shell (confined to FILES_ROOT)
-│   └── routes.py         — Endpoints: GET /health (open), POST /chat (auth required)
+│   └── routes.py         — Endpoints: GET /health (open), POST /chat and /approvals/{id} (auth required)
 ├── .github/
 │   └── workflows/
 │       └── ci.yml        — GitHub Actions: runs pytest on push/PR to main (Python 3.12, Ubuntu + Windows)
+├── evals/
+│   └── tool_calling.py   — checks which action a real Ollama model picks (manual, not in CI)
 └── tests/
+    ├── test_actions.py   — LLM tool calls and approvals, mocked LLM
     ├── test_tools.py     — app allow-list, injection rejection, path confinement
     ├── test_agent.py     — mocked OpenAI client, provider selection, local→cloud fallback, timeouts
     ├── test_auth.py      — 401 no key, 403 wrong key, 200 valid key, 500 unconfigured or example key
@@ -43,7 +48,7 @@ pip install -r requirements.txt
 For local mode, Ollama must be running with the model pulled:
 
 ```cmd
-ollama pull gemma3:4b
+ollama pull qwen3:4b
 ollama serve
 ```
 
@@ -62,7 +67,7 @@ LLM_PROVIDER=auto
 LLM_TIMEOUT=120
 
 # Local model (Ollama)
-MODEL=gemma3:4b
+MODEL=qwen3:4b
 OLLAMA_BASE_URL=http://localhost:11434
 
 # Cloud model (any OpenAI-compatible API)
@@ -85,7 +90,7 @@ Values in `.env` replace variables already set in the terminal. Restart the serv
   - `api`: cloud API only.
   - `auto`: try Ollama first. If Ollama is unreachable or the model isn't pulled, use the cloud API.
 - `LLM_TIMEOUT`: seconds to wait for the model, per attempt. Raise it if a slow local model needs longer. Connecting is limited to 5 seconds.
-- `MODEL` and `OLLAMA_BASE_URL`: the Ollama model name (pull it first) and the server address.
+- `MODEL` and `OLLAMA_BASE_URL`: the Ollama model name (pull it first) and the server address. For actions, use a model that supports tools, such as `qwen3:4b`. `gemma3:4b` does not, so it can only chat.
 - `LLM_API_BASE_URL`, `LLM_API_KEY` and `LLM_API_MODEL`: the cloud provider settings. Any OpenAI-compatible endpoint works. The URL defaults to OpenAI. The key and model are required for `api` mode, and for `auto` mode to have a fallback.
 - `FILES_ROOT`: the only folder `read_file` and `run_shell` may read or list.
 - `ALLOWED_APPS`: comma-separated names `open_app` may launch, case-insensitive. It replaces the default list (`DEFAULT_ALLOWED_APPS` in `tools.py`).
@@ -98,7 +103,9 @@ In `api` mode, and when `auto` falls back, chat messages leave the machine and g
 uvicorn backend.main:app --reload
 ```
 
-The API is available at `http://127.0.0.1:8000`. Interactive docs at `/docs`.
+The API is available at `http://127.0.0.1:8000`. Open that address in a browser for the chat window. Interactive docs at `/docs`.
+
+The chat window asks once for your `API_KEY` and keeps it in that browser's local storage. **Change key** removes it. When Kora wants to open an app, the window shows Yes and No buttons.
 
 ## Run tests
 
@@ -135,6 +142,24 @@ curl -X POST http://127.0.0.1:8000/chat \
   -d "{\"message\": \"Read this file\", \"action\": \"read_file\", \"argument\": \"./notes.txt\"}"
 ```
 
+### POST /approvals/{id}
+Requires `X-API-Key` header. When the LLM wants to open an app, `/chat` does not open it. It returns an approval:
+
+```json
+{"reply": "Open calc?", "result": null, "approvals": [{"id": "...", "action": "open_app", "argument": "calc"}]}
+```
+
+Send the user's decision with that id, using `true` to open the app or `false` to refuse:
+
+```bash
+curl -X POST http://127.0.0.1:8000/approvals/THE_ID \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: your-own-random-key" \
+  -d "{\"approve\": true}"
+```
+
+An approval works once and expires after 5 minutes. After that, the response is 404. Typing "yes" in the chat does not approve anything.
+
 ### Shell commands
 
 The `shell` action supports a fixed set of commands. They are implemented in Python and behave the same on every OS:
@@ -156,6 +181,8 @@ A missing file gives a 200 response with `returncode` 1 and a message in `stderr
 - **File confinement**: `read_file`, plus the path arguments of `cat`, `type`, `ls` and `dir`, must resolve (symlinks followed) inside `FILES_ROOT`. `.env*` files and the `.git`, `.ssh`, `.aws`, `.gnupg` and `.venv` folders are always denied. Violations raise `PermissionError` (400). Relative paths start from `FILES_ROOT`.
 - **Constant-time key check**: `auth.py` compares API keys with `secrets.compare_digest`.
 - **App allow-list**: `open_app` only launches names in `ALLOWED_APPS` (or the default list). It also rejects shell metacharacters (`& | ; < > $ () {} ! " '`).
+- **Approval for LLM actions**: the LLM cannot open an app itself. The approval comes from the client, never from text the model writes, and the app is checked against the allow-list again when approved. A direct `open_app` request from a client needs no extra approval.
+- **No actions for the cloud**: only the local model gets tools, so file names are not sent to a cloud provider.
 - **App verification**: On Windows, `open_app` uses `shutil.which()` to verify an app exists before launching. Missing apps and failed launches return 400.
 - **Error handling**: `routes.py` maps tool errors (`OSError`, including `FileNotFoundError` and `PermissionError`, and `ValueError`) to 400. LLM failures return 503 (no provider reachable or configured), 502 (the provider returned an error) or 504 (the model took longer than `LLM_TIMEOUT`).
 - Keep the server bound to localhost. Treat all action arguments as untrusted input. Do not expose `.env` or command output containing secrets.
@@ -222,6 +249,8 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 
 ## Architecture decisions
 
+- **Limited tool loop**: one message uses at most 3 model calls, and the last has no tools, so the model has to answer.
+- **Approvals in memory**: simple, and a restart clears them. The server must run as a single process.
 - **Shell commands in Python**: a check is only reliable if nothing re-interprets the input afterwards. To add a command, write a function, register it in `_COMMANDS`, and pass every path through `safe_path`.
 - **One SDK for local and cloud**: Ollama exposes an OpenAI-compatible API, so the `openai` package is the client for both Ollama and the cloud API. Switching between them is only a `.env` change. In `auto` mode, fallback happens only on a connection error or a missing model (404). Other errors, such as a bad prompt, a rate limit or a slow reply, are returned as they are and don't silently switch providers. The Ollama client has retries turned off so the fallback happens quickly.
 - **FastAPI dependency injection for auth**: `require_api_key` is a reusable dependency — add it to any new route that needs protection.
@@ -234,7 +263,7 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 - [x] Connect `/chat` to AI model using configuration from `.env` (Ollama, gemma3:4b)
 - [x] Restructure project: separate models, agent, routes, and tools
 - [x] Set up GitHub Actions CI pipeline
-- [x] Comprehensive test suite: 139 tests across tools, agent, API, and auth
+- [x] Comprehensive test suite: 165 tests across tools, agent, API, and auth
 - [x] Replace unrestricted shell execution with a safe command allow-list
 - [x] Harden `open_app`: reject shell metacharacters, verify apps on Windows
 - [x] Fix error handling: catch `TimeoutExpired`, `PermissionError`, `OSError` in routes
@@ -247,10 +276,13 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 - [x] Replace `run_shell` processes with Python functions (fixes the Windows and Linux path bypasses)
 - [x] Add an app allow-list, reject example API keys, add an LLM timeout
 - [x] Run CI on Windows as well as Ubuntu
+- [x] Let the local LLM open apps (with approval), list files and get the time
+- [x] Add a system prompt
+- [x] Add a simple web chat window with Yes/No approval buttons
 
 ### Remaining
-- [ ] Let the LLM call tools, and add a system prompt and conversation memory (after the approval flow)
-- [ ] Add an explicit approval flow for powerful OS actions
+- [ ] Add conversation memory
 - [ ] Add structured logging
-- [ ] Add a simple desktop or web client
+- [ ] Turn the web chat window into a desktop app
 - [ ] Add streaming responses for long-running assistant replies
+- [ ] Read and analyse documents, using RAG (last, after the other stages)

@@ -13,21 +13,26 @@ _Last updated: 2026-12-30_
 
 | Stage | Goal | Status |
 |---|---|---|
-| 1. Foundation | API, login, local and cloud chat, basic OS actions, tests, CI | 🟡 Nearly done |
-| 2. Brain | LLM picks and runs actions, conversation memory, system prompt | ⬜ Not started |
-| 3. Safety | Approval before powerful actions, structured logging | ⬜ Not started |
-| 4. Interface | Desktop or web client, streaming replies | ⬜ Not started |
-| 5. Abilities | Write and search files, reminders, clipboard, web search, voice | ⬜ Not started |
+| 1. Foundation | API, login, local and cloud chat, basic OS actions, tests, CI | ✅ Done |
+| 2. Brain | LLM picks and runs actions, conversation memory, system prompt | 🟡 Actions and system prompt done, memory next |
+| 3. Safety | Approval before powerful actions, structured logging | 🟡 Approval done, logging next |
+| 4. Interface | Desktop or web client, streaming replies | 🟡 Web chat window done |
+| 5. Abilities | Write and search for files, reminders, clipboard, web search, voice | ⬜ Not started |
 | 6. Packaging | Installer, start with Windows, settings screen | ⬜ Not started |
+| 7. Documents | Read and analyse documents with RAG | ⬜ Planned last |
 
 ### Next steps
 
 - [x] Set a real `API_KEY` in `.env` (example values are now refused)
-- [ ] Push and confirm CI passes on both Ubuntu and Windows
+- [x] Push and confirm CI passes on both Ubuntu and Windows
 - [x] Try one real chat with Ollama
 - [ ] Try the cloud fallback with a real provider (optional, tests use a simulated one)
-- [ ] Test how reliably `qwen3:4b` calls tools (Ollama lists `gemma3:4b` as not supporting them)
-- [ ] Plan stages 2 and 3 together, so approval exists before the LLM can act
+- [x] Test how reliably `qwen3:4b` calls tools (Ollama lists `gemma3:4b` as not supporting them)
+- [x] Let the LLM request actions, with approval before it opens an app
+- [x] Add a system prompt
+- [x] Set `MODEL=qwen3:4b` in `.env` (`gemma3:4b` can only chat)
+- [ ] Add conversation memory
+- [ ] Add structured logging
 
 ## Work log
 
@@ -38,6 +43,11 @@ Newest first.
 - Added this file.
 - Ran the first real chat with Ollama and `gemma3:4b`. Login, file reading, `ls` and the blocked cases also worked on the live server.
 - Made `.env` take priority over variables already set in the terminal.
+- Merged pull request #1. CI passed on Ubuntu and Windows, which completes stage 1.
+- Tested tool calling with `evals/tool_calling.py`. `qwen3:4b` with thinking on chose correctly in 24 of 24 requests (one run each): median 4.2 seconds, slowest 20.2. No action was executed.
+- Kora now understands requests such as "open Calculator". It asks first, and opens the app only after approval through `/approvals/{id}`. Listing files and telling the time need no approval.
+- Reran the test with Kora's real prompt and actions: 23 of 23 correct, median 4.3 seconds, slowest 24.9. Requests that need two model calls took 15 to 26 seconds.
+- Added a chat window at `http://127.0.0.1:8000/` with Yes and No buttons, because copying approval ids from `/docs` was awkward and error-prone.
 
 ### 2026-12-29: Security and reliability fixes
 
@@ -62,6 +72,13 @@ Newest first.
 ## Problems we faced
 
 Newest first.
+
+### Kora said it opened Calculator, but didn't (2026-12-30)
+
+- **What happened:** "Open Calculator" got the reply "I've opened a calculator", but nothing opened. It also made up the time.
+- **Why:** the server was still running code from before actions existed, and `MODEL` was `gemma3:4b`, which cannot use tools. It invented plausible answers.
+- **Solution:** switched to `qwen3:4b`, restarted the server, and told chat-only models to say what they cannot do.
+- **Lesson:** restart after code or `.env` changes, and don't trust a model's claim that it did something.
 
 ### The server kept using the old API key (2026-12-30)
 
@@ -107,6 +124,10 @@ Newest first.
 
 | Date | Decision | Reason |
 |---|---|---|
+| 2026-12-30 | Build document reading last, as its own stage | It needs RAG to handle large or many documents, so the LLM has no file-reading action until then |
+| 2026-12-30 | The LLM must get approval to open an app | A model can misunderstand, so the user has the final say |
+| 2026-12-30 | Only the local model gets actions | Keeps file names off cloud servers |
+| 2026-12-30 | Use `qwen3:4b`, with thinking on, for tool calling | 24 of 24 correct, and it runs locally. With thinking off, its reasoning leaked into the reply |
 | 2026-12-29 | Write shell commands in Python | Removes the gap between what is checked and what runs |
 | 2026-12-29 | `open_app` uses an allow-list | Safer to list what is allowed than guess what is dangerous |
 | 2026-12-29 | A slow model never triggers the cloud fallback | Keeps private messages on the computer |

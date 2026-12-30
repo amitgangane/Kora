@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from backend.tools import SHELL_ALLOW_LIST, open_app, read_file, run_shell
+from backend.tools import SHELL_ALLOW_LIST, list_files, open_app, read_file, run_shell
 
 
 # --- open_app: validation ---
@@ -364,3 +364,17 @@ def test_run_shell_ls_multiple_targets(root):
         (root / name).mkdir()
         (root / name / f"{name}.txt").write_text("")
     assert run_shell("ls one two")["stdout"] == "one:\none.txt\n\ntwo:\ntwo.txt\n"
+
+
+# --- list_files ---
+
+@pytest.mark.parametrize("path", [".", "", "/"])
+def test_list_files_top_folder(root, path):
+    (root / "my notes.txt").write_text("")
+    (root / ".env").write_text("")
+    assert list_files(path) == "my notes.txt\n"
+
+
+def test_list_files_outside_root_denied(root):
+    with pytest.raises(PermissionError, match="outside"):
+        list_files("..")

@@ -7,22 +7,60 @@ LLM_PROVIDER picks which one to use:
 - "api": cloud API only.
 - "auto": try Ollama first; if it is unreachable or the model is not
   pulled, fall back to the cloud API.
+
+The local model may also request a few actions. Harmless ones run right away;
+opening an app only creates an approval for the user to accept or refuse. The
+cloud API gets no actions, so nothing about local files is sent to it.
 """
 
+import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 
 import httpx
-from openai import APIConnectionError, APITimeoutError, NotFoundError, OpenAI
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    BadRequestError,
+    NotFoundError,
+    OpenAI,
+)
+
+from backend import approvals
+from backend.approvals import PendingAction
+from backend.tools import allowed_apps, check_app, list_files
 
 DEFAULT_TIMEOUT_SECONDS = 120.0
 CONNECT_TIMEOUT_SECONDS = 5.0
+
+SYSTEM_PROMPT = "You are Kora, a desktop assistant on the user's own computer."
+TOOLS_PROMPT = (
+    " Use a tool only when the request needs one of them. Otherwise answer directly."
+    " If no tool can do what is asked, say so. Never claim an app was opened:"
+    " the user has to approve it first."
+)
+NO_TOOLS_PROMPT = (
+    " You can only chat. You cannot open apps, see files, or know the current date or time."
+    " If asked for any of these, say you cannot do it. Never pretend that you did."
+)
+
+# Model calls per message. The last one gets no tools, so it has to answer.
+MAX_ROUNDS = 3
+# Local models have a small context window, so long listings are cut.
+MAX_TOOL_CHARS = 2000
 
 VALID_PROVIDERS = {"ollama", "api", "auto"}
 
 
 class LLMUnavailableError(RuntimeError):
     """No configured LLM provider could answer the request."""
+
+
+@dataclass(frozen=True)
+class AgentReply:
+    reply: str
+    approvals: list[PendingAction] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -102,16 +140,113 @@ def get_client(provider: Provider) -> OpenAI:
     )
 
 
-def _complete(provider: Provider, message: str) -> str:
+def _tool(name: str, description: str, **params: str) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": {k: {"type": "string", "description": v} for k, v in params.items()},
+                "required": list(params),
+            },
+        },
+    }
+
+
+def tool_definitions() -> list[dict]:
+    """Actions the local model may request."""
+    return [
+        _tool("open_app", "Open a desktop application.",
+              app_name=f"Executable name, one of: {', '.join(sorted(allowed_apps()))}"),
+        _tool("list_files", "List the files in a folder.",
+              path="Folder relative to the files folder. Use . for the folder itself"),
+        _tool("get_date_time", "Get the current date and time."),
+    ]
+
+
+def _run_tool(name: str, arguments: str, pending: list[PendingAction]) -> str:
+    """Handle one tool call and return the text the model sees."""
+    try:
+        args = json.loads(arguments or "{}")
+        if not isinstance(args, dict):
+            raise ValueError("arguments must be an object")
+        if name == "open_app":
+            app = check_app(str(args.get("app_name", "")))
+            if app.lower() not in {item.argument.lower() for item in pending}:
+                pending.append(approvals.add("open_app", app))
+            return "Waiting for the user's approval. The app is not open yet."
+        if name == "list_files":
+            listing = list_files(str(args.get("path", "."))) or "(empty folder)"
+            if len(listing) > MAX_TOOL_CHARS:
+                listing = listing[:MAX_TOOL_CHARS] + "\n(list cut short)"
+            return listing
+        if name == "get_date_time":
+            return datetime.now().astimezone().strftime("%A, %d %B %Y, %H:%M (UTC%z)")
+        raise ValueError(f"unknown tool: {name}")
+    except (OSError, ValueError, RuntimeError) as exc:
+        return f"Error: {exc}"
+
+
+def _approval_question(pending: list[PendingAction]) -> str:
+    return f"Open {' and '.join(item.argument for item in pending)}?"
+
+
+def _complete(provider: Provider, message: str) -> AgentReply:
     client = get_client(provider)
-    response = client.chat.completions.create(
-        model=provider.model,
-        messages=[{"role": "user", "content": message}],
-    )
-    return response.choices[0].message.content or ""
+    use_tools = provider.name == "ollama"
+    system = {"role": "system", "content": SYSTEM_PROMPT + (TOOLS_PROMPT if use_tools else NO_TOOLS_PROMPT)}
+    messages: list[dict] = [system, {"role": "user", "content": message}]
+    pending: list[PendingAction] = []
+
+    for remaining in reversed(range(MAX_ROUNDS)):
+        extra = {"tools": tool_definitions()} if use_tools and remaining else {}
+        try:
+            response = client.chat.completions.create(
+                model=provider.model, messages=messages, **extra
+            )
+        except BadRequestError as exc:
+            if not extra or "does not support tools" not in str(exc):
+                raise
+            # A model without tool support can still chat.
+            use_tools = False
+            system["content"] = SYSTEM_PROMPT + NO_TOOLS_PROMPT
+            response = client.chat.completions.create(model=provider.model, messages=messages)
+
+        answer = response.choices[0].message
+        calls = answer.tool_calls if use_tools and remaining else None
+        if not calls:
+            break
+
+        messages.append({
+            "role": "assistant",
+            "content": answer.content or "",
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.function.name, "arguments": call.function.arguments},
+                }
+                for call in calls
+            ],
+        })
+        waiting = len(pending)
+        for call in calls:
+            result = _run_tool(call.function.name, call.function.arguments, pending)
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+        # Only approvals were requested: ask the user now, without another
+        # slow model call.
+        if len(pending) - waiting == len(calls):
+            return AgentReply(_approval_question(pending), pending)
+
+    reply = answer.content or ""
+    if pending:
+        reply = f"{reply}\n\n{_approval_question(pending)}".strip()
+    return AgentReply(reply, pending)
 
 
-def chat(message: str) -> str:
+def chat(message: str) -> AgentReply:
     providers = get_providers()
     failures: list[str] = []
 
