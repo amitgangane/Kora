@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kora</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>Kora</h1>
+    <div id="actions" hidden>
+      <button id="new-chat" type="button" class="quiet">New chat</button>
+      <button id="show-activity" type="button" class="quiet">Activity</button>
+      <button id="change-key" type="button" class="quiet">Change key</button>
+    </div>
+  </header>
+
+  <form id="key-form" hidden>
+    <h2>Enter your Kora key</h2>
+    <p>It is the value after <code>API_KEY=</code> in your <code>.env</code> file. This browser will remember it.</p>
+    <p id="key-error" class="error" role="alert"></p>
+    <label for="key">Key</label>
+    <input id="key" type="password" autocomplete="off" required>
+    <button type="submit">Continue</button>
+  </form>
+
+  <main id="chat" hidden>
+    <div id="messages" role="log" aria-live="polite"></div>
+    <form id="chat-form">
+      <input id="message" aria-label="Message" placeholder="Ask Kora, or say “Open Calculator”" autocomplete="off" required>
+      <button id="send" type="submit">Send</button>
+    </form>
+  </main>
+  <dialog id="activity" aria-labelledby="activity-title">
+    <div class="dialog-head">
+      <h2 id="activity-title">What Kora did</h2>
+      <form method="dialog"><button class="quiet">Close</button></form>
+    </div>
+    <p id="activity-note" class="waiting"></p>
+    <ul id="activity-list"></ul>
+  </dialog>
+  <script src="/static/app.js"></script>
+</body>
+</html>

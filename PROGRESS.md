@@ -5,7 +5,7 @@ The running record of how Kora is being built: where it stands, what was done, w
 - **`AGENT.md`** describes how the project works *now*.
 - **`PROGRESS.md`** (this file) records how it *got* here.
 
-**Keeping it up to date:** at the end of a work session, update the stage table, add an entry at the top of the work log, and record any problem that took real effort to solve. Templates are at the bottom.
+**Keeping it up to date:** after every commit, add it to the commit history and the work log, update the stage table and next steps, and record any problem or decision. If the commit changes how Kora works, update `AGENT.md` too. Templates are at the bottom.
 
 ## Current status
 
@@ -13,21 +13,46 @@ _Last updated: 2026-12-30_
 
 | Stage | Goal | Status |
 |---|---|---|
-| 1. Foundation | API, login, local and cloud chat, basic OS actions, tests, CI | 🟡 Nearly done |
-| 2. Brain | LLM picks and runs actions, conversation memory, system prompt | ⬜ Not started |
-| 3. Safety | Approval before powerful actions, structured logging | ⬜ Not started |
-| 4. Interface | Desktop or web client, streaming replies | ⬜ Not started |
-| 5. Abilities | Write and search files, reminders, clipboard, web search, voice | ⬜ Not started |
+| 1. Foundation | API, login, local and cloud chat, basic OS actions, tests, CI | ✅ Done |
+| 2. Brain | LLM picks and runs actions, conversation memory, system prompt | ✅ Done |
+| 3. Safety | Approval before powerful actions, structured logging | ✅ Done |
+| 4. Interface | Desktop or web client, streaming replies | 🟡 Web chat window and streaming done, desktop app next |
+| 5. Abilities | Notes, file search, reminders, clipboard, web search, voice | 🟡 Notes and file search done |
 | 6. Packaging | Installer, start with Windows, settings screen | ⬜ Not started |
+| 7. Documents | Read and analyse documents with RAG | ⬜ Planned last |
 
 ### Next steps
 
 - [x] Set a real `API_KEY` in `.env` (example values are now refused)
-- [ ] Push and confirm CI passes on both Ubuntu and Windows
+- [x] Push and confirm CI passes on both Ubuntu and Windows
 - [x] Try one real chat with Ollama
-- [ ] Try the cloud fallback with a real provider (optional, tests use a simulated one)
-- [ ] Test how reliably `qwen3:4b` calls tools (Ollama lists `gemma3:4b` as not supporting them)
-- [ ] Plan stages 2 and 3 together, so approval exists before the LLM can act
+- [x] Test how reliably `qwen3:4b` calls tools (Ollama lists `gemma3:4b` as not supporting them)
+- [x] Let the LLM request actions, with approval before it opens an app
+- [x] Add a system prompt
+- [x] Set `MODEL=qwen3:4b` in `.env` (`gemma3:4b` can only chat)
+- [x] Add conversation memory
+- [ ] Decide whether Kora should remember things after a restart
+- [x] Add an activity log
+- [x] Add a running log for errors and slow replies
+- [x] Add tools to save notes and find files
+- [ ] Add reminders and clipboard tools
+- [ ] Turn the chat window into a desktop app
+- [ ] After all tools work locally: switch to a smarter cloud model with a real API key. Decide first which actions and data it may use, then rerun `evals/tool_calling.py` against it (the script needs a small change for that)
+
+## Commit history
+
+Newest first. Commits that only update documentation are not listed. For anything older, run `git log`.
+
+| Commit | Date | Branch | What changed |
+|---|---|---|---|
+| `2a1b5ab` | 2026-12-30 | `feature/tool-calling` | Save notes, find files by name, and a running log (`logs/kora.log`) |
+| `3a2e9e2` | 2026-12-30 | `feature/tool-calling` | Activity log and Activity button |
+| `242b4a5` | 2026-12-30 | `feature/tool-calling` | Replies appear as they are written, with a Stop button |
+| `243ffc7` | 2026-12-30 | `feature/tool-calling` | Conversation memory and New chat button |
+| `55ea820` | 2026-12-30 | `feature/tool-calling` | Kora can open apps after approval; chat window with Yes and No buttons |
+| `ea0d5c6` | 2026-12-30 | `main` | Merged pull request #1 into `main` |
+| `52a91e9` | 2026-12-30 | `main` | `.env` takes priority over terminal variables |
+| `eefe386` | 2026-12-30 | `main` | Fixed the shell file access bypass; added the app allow-list and LLM timeout |
 
 ## Work log
 
@@ -38,6 +63,18 @@ Newest first.
 - Added this file.
 - Ran the first real chat with Ollama and `gemma3:4b`. Login, file reading, `ls` and the blocked cases also worked on the live server.
 - Made `.env` take priority over variables already set in the terminal.
+- Merged pull request #1. CI passed on Ubuntu and Windows, which completes stage 1.
+- Tested tool calling with `evals/tool_calling.py`. `qwen3:4b` with thinking on chose correctly in 24 of 24 requests (one run each): median 4.2 seconds, slowest 20.2. No action was executed.
+- Kora now understands requests such as "open Calculator". It asks first, and opens the app only after approval through `/approvals/{id}`. Listing files and telling the time need no approval.
+- Reran the test with Kora's real prompt and actions: 23 of 23 correct, median 4.3 seconds, slowest 24.9. Requests that need two model calls took 15 to 26 seconds.
+- Added a chat window at `http://127.0.0.1:8000/` with Yes and No buttons, because copying approval ids from `/docs` was awkward and error-prone.
+- Added conversation memory and a New chat button. In a live chat, `qwen3:4b` recalled a name from seven messages earlier and knew which app had been approved and which refused. This completes stage 2.
+- Replies now stream into the chat window, with a Stop button. In one test, a reply of about 100 words started after 7.9 seconds and finished after 9.9; the first wait is the model thinking.
+- Added an activity log and an Activity button in the chat window. This completes stage 3.
+- Set `FILES_ROOT` to a separate `Documents/Kora` folder, so Kora no longer works inside its own code.
+- Added two tools: save a note (with approval) and find files by name. `qwen3:4b` chose correctly in 29 of 29 requests (one run each): median 4.5 seconds, slowest 15.7.
+- Added a running log, `logs/kora.log`, for errors, reply times, refused requests and crashes. Before this, errors were only shown in the terminal and lost when it closed.
+- Committed the notes, file search and running log together (`2a1b5ab`), with 240 tests passing and 1 skipped (it needs a Windows permission).
 
 ### 2026-12-29: Security and reliability fixes
 
@@ -62,6 +99,27 @@ Newest first.
 ## Problems we faced
 
 Newest first.
+
+### No logs appeared, although logging was built (2026-12-30)
+
+- **What happened:** there was no `logs` folder, and `/activity` returned 404.
+- **Why:** the running server had been started before the activity log was added. Python keeps using the code it loaded at the start.
+- **Solution:** restart the server after every code or `.env` change, then refresh the chat window.
+- **Lesson:** if a new feature seems missing, restart first.
+
+### Stop didn't really stop the model (2026-12-30)
+
+- **What happened:** after stopping a long reply, the next message took 46 seconds.
+- **Why:** the web framework left the reply generator open when the browser disconnected, so Ollama kept writing in the background.
+- **Solution:** the server now closes the model's stream on disconnect. The next message took about 7 seconds.
+- **Lesson:** test cancelling with the real model. The mocked tests all passed with this bug present.
+
+### Kora said it opened Calculator, but didn't (2026-12-30)
+
+- **What happened:** "Open Calculator" got the reply "I've opened a calculator", but nothing opened. It also made up the time.
+- **Why:** the server was still running code from before actions existed, and `MODEL` was `gemma3:4b`, which cannot use tools. It invented plausible answers.
+- **Solution:** switched to `qwen3:4b`, restarted the server, and told chat-only models to say what they cannot do.
+- **Lesson:** restart after code or `.env` changes, and don't trust a model's claim that it did something.
 
 ### The server kept using the old API key (2026-12-30)
 
@@ -107,6 +165,14 @@ Newest first.
 
 | Date | Decision | Reason |
 |---|---|---|
+| 2026-12-30 | Notes can only be added, never changed or overwritten | A mistake by the model cannot destroy anything |
+| 2026-12-30 | Log actions, but never chat text or file contents | Shows what Kora did without keeping private conversations |
+| 2026-12-30 | Build and test everything with local models, then move to a smarter cloud model | Development stays free and private |
+| 2026-12-30 | Memory is short and lost on restart | The local model has little room, and nothing private is saved to disk |
+| 2026-12-30 | Build document reading last, as its own stage | It needs RAG to handle large or many documents, so the LLM has no file-reading action until then |
+| 2026-12-30 | The LLM must get approval to open an app | A model can misunderstand, so the user has the final say |
+| 2026-12-30 | Only the local model gets actions | Keeps file names off cloud servers |
+| 2026-12-30 | Use `qwen3:4b`, with thinking on, for tool calling | 24 of 24 correct, and it runs locally. With thinking off, its reasoning leaked into the reply |
 | 2026-12-29 | Write shell commands in Python | Removes the gap between what is checked and what runs |
 | 2026-12-29 | `open_app` uses an allow-list | Safer to list what is allowed than guess what is dangerous |
 | 2026-12-29 | A slow model never triggers the cloud fallback | Keeps private messages on the computer |
@@ -118,6 +184,8 @@ Newest first.
 Copy these when adding an entry. Never paste API keys or other secrets here.
 
 ```markdown
+| `commit` | YYYY-MM-DD | `branch` | What changed |
+
 ### YYYY-MM-DD: Short title
 
 - What was done (`commit`)

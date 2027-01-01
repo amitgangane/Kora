@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from openai import APITimeoutError, InternalServerError
 
 import backend.main
-from backend.agent import LLMUnavailableError
+from backend.agent import AgentReply, LLMUnavailableError
 from backend.main import app
 
 client = TestClient(app)
@@ -36,10 +36,26 @@ def test_health_returns_ok():
     assert response.json() == {"status": "ok"}
 
 
+# --- chat window ---
+
+def test_chat_page_is_served_without_the_key():
+    with _auth():
+        response = client.get("/")
+    assert response.status_code == 200
+    assert "Kora" in response.text
+    assert API_KEY not in response.text
+    assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+
+
+def test_chat_page_files_exist():
+    for name in ("app.js", "style.css"):
+        assert client.get(f"/static/{name}").status_code == 200
+
+
 # --- /chat with LLM ---
 
 def test_chat_plain_message():
-    with _auth(), patch("backend.routes.agent_chat", return_value="Hello back!"):
+    with _auth(), patch("backend.routes.agent_chat", return_value=AgentReply("Hello back!")):
         response = client.post("/chat", json={"message": "hi"}, headers=HEADERS)
     assert response.status_code == 200
     assert response.json()["reply"] == "Hello back!"

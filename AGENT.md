@@ -2,7 +2,7 @@
 
 A local desktop AI assistant with a FastAPI backend. By default it runs entirely on-device using Ollama. When a local model is not available, it can use any OpenAI-compatible cloud API instead (see `LLM_PROVIDER`). The backend exposes a REST API that routes chat messages to a local LLM and handles OS actions (open apps, read files, run shell commands).
 
-The LLM and the OS actions are separate paths. A request with an `action` runs that tool directly and never reaches the LLM; a request without one goes to the LLM, which cannot call tools. Each message is sent on its own, with no system prompt or conversation history.
+There are two ways to run an action. A client can name one directly with `action`, which skips the LLM. Or the user can ask in plain words, and the local LLM requests the action. The LLM can list files, find files by name, and get the date and time straight away. Opening an app or saving a note always waits for the user's approval. It cannot read file contents; that is planned for later. Recent messages in the same chat are remembered until the server restarts.
 
 ## Project structure
 
@@ -14,15 +14,26 @@ Kora/
 ├── requirements.txt      — Python dependencies (fastapi, uvicorn, pydantic, openai, python-dotenv)
 ├── backend/
 │   ├── main.py           — FastAPI app init, loads .env, mounts router
-│   ├── models.py         — Pydantic schemas: ChatRequest, ChatResponse
-│   ├── agent.py          — LLM client: Ollama, cloud API, or auto fallback (OpenAI SDK)
+│   ├── models.py         — Pydantic schemas: ChatRequest, ChatResponse, Approval
+│   ├── agent.py          — LLM client: Ollama, cloud API, or auto fallback; tool calling (OpenAI SDK)
+│   ├── static/           — chat window (index.html, app.js, style.css), served at /
+│   ├── memory.py         — recent turns of each conversation (in memory)
+│   ├── activity.py       — log of actions, in logs/activity.jsonl
+│   ├── applog.py         — running log: starts, reply times, actions, errors, in logs/kora.log
+│   ├── approvals.py      — actions waiting for the user's yes or no (in memory)
 │   ├── auth.py           — API key auth: X-API-Key header, FastAPI dependency injection
 │   ├── tools.py          — OS tools: open_app (allow-list), read_file + run_shell (confined to FILES_ROOT)
-│   └── routes.py         — Endpoints: GET /health (open), POST /chat (auth required)
+│   └── routes.py         — Endpoints: GET /health (open), POST /chat, /chat/stream, /approvals/{id} and GET /activity (auth required)
 ├── .github/
 │   └── workflows/
 │       └── ci.yml        — GitHub Actions: runs pytest on push/PR to main (Python 3.12, Ubuntu + Windows)
+├── evals/
+│   └── tool_calling.py   — checks which action a real Ollama model picks (manual, not in CI)
 └── tests/
+    ├── conftest.py       — keeps test entries out of the real logs
+    ├── test_applog.py    — the running log, and what must not be in it
+    ├── test_activity.py  — what is logged, and what must not be
+    ├── test_actions.py   — LLM tool calls, approvals, conversation memory and streaming, mocked LLM
     ├── test_tools.py     — app allow-list, injection rejection, path confinement
     ├── test_agent.py     — mocked OpenAI client, provider selection, local→cloud fallback, timeouts
     ├── test_auth.py      — 401 no key, 403 wrong key, 200 valid key, 500 unconfigured or example key
@@ -43,7 +54,7 @@ pip install -r requirements.txt
 For local mode, Ollama must be running with the model pulled:
 
 ```cmd
-ollama pull gemma3:4b
+ollama pull qwen3:4b
 ollama serve
 ```
 
@@ -62,7 +73,7 @@ LLM_PROVIDER=auto
 LLM_TIMEOUT=120
 
 # Local model (Ollama)
-MODEL=gemma3:4b
+MODEL=qwen3:4b
 OLLAMA_BASE_URL=http://localhost:11434
 
 # Cloud model (any OpenAI-compatible API)
@@ -85,9 +96,10 @@ Values in `.env` replace variables already set in the terminal. Restart the serv
   - `api`: cloud API only.
   - `auto`: try Ollama first. If Ollama is unreachable or the model isn't pulled, use the cloud API.
 - `LLM_TIMEOUT`: seconds to wait for the model, per attempt. Raise it if a slow local model needs longer. Connecting is limited to 5 seconds.
-- `MODEL` and `OLLAMA_BASE_URL`: the Ollama model name (pull it first) and the server address.
+- `MODEL` and `OLLAMA_BASE_URL`: the Ollama model name (pull it first) and the server address. For actions, use a model that supports tools, such as `qwen3:4b`. `gemma3:4b` does not, so it can only chat.
 - `LLM_API_BASE_URL`, `LLM_API_KEY` and `LLM_API_MODEL`: the cloud provider settings. Any OpenAI-compatible endpoint works. The URL defaults to OpenAI. The key and model are required for `api` mode, and for `auto` mode to have a fallback.
 - `FILES_ROOT`: the only folder `read_file` and `run_shell` may read or list.
+- `LOG_DIR`: folder for both logs (default: `logs/` in the project, ignored by git).
 - `ALLOWED_APPS`: comma-separated names `open_app` may launch, case-insensitive. It replaces the default list (`DEFAULT_ALLOWED_APPS` in `tools.py`).
 
 In `api` mode, and when `auto` falls back, chat messages leave the machine and go to the cloud provider. OS actions always run locally.
@@ -98,7 +110,9 @@ In `api` mode, and when `auto` falls back, chat messages leave the machine and g
 uvicorn backend.main:app --reload
 ```
 
-The API is available at `http://127.0.0.1:8000`. Interactive docs at `/docs`.
+The API is available at `http://127.0.0.1:8000`. Open that address in a browser for the chat window. Interactive docs at `/docs`.
+
+The chat window asks once for your `API_KEY` and keeps it in that browser's local storage. **Change key** removes it. When Kora wants to open an app or save a note, the window shows Yes and No buttons, and the full text of the note. Replies appear as they are written, and **Stop** ends one early. **Activity** shows what Kora did.
 
 ## Run tests
 
@@ -135,6 +149,52 @@ curl -X POST http://127.0.0.1:8000/chat \
   -d "{\"message\": \"Read this file\", \"action\": \"read_file\", \"argument\": \"./notes.txt\"}"
 ```
 
+**Continuing a conversation**: each LLM reply includes a `conversation_id`. Send it with the next message and Kora remembers what came before. Without it, or if the server no longer knows it, a new conversation starts and the reply has a new id.
+
+### POST /chat/stream
+Requires `X-API-Key` header. Takes `message` and `conversation_id`, and sends the reply while it is being written, as one JSON object per line. The chat window uses this.
+
+| `type` | Meaning |
+|---|---|
+| `status` | What Kora is doing, such as "Looking at your files…" |
+| `text` | The next piece of the reply |
+| `reset` | Discard the text so far; a new answer is starting |
+| `done` | Always last on success. Same fields as a `/chat` response, with the full reply |
+| `error` | Always last on failure, with `status` and `detail`. The HTTP status is still 200 |
+
+Ignore blank lines. Closing the connection stops the model, and the unfinished exchange is not remembered.
+
+### POST /approvals/{id}
+Requires `X-API-Key` header. When the LLM wants to open an app or save a note, `/chat` does not do it. It returns an approval:
+
+```json
+{"reply": "Open calc?", "result": null, "approvals": [{"id": "...", "action": "open_app", "argument": "calc", "content": ""}]}
+```
+
+For a note, `action` is `create_note`, `argument` is the file it will be saved as, and `content` is its text.
+
+Send the user's decision with that id, using `true` to go ahead or `false` to refuse:
+
+```bash
+curl -X POST http://127.0.0.1:8000/approvals/THE_ID \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: your-own-random-key" \
+  -d "{\"approve\": true}"
+```
+
+An approval works once and expires after 5 minutes. After that, the response is 404. Typing "yes" in the chat does not approve anything.
+
+### GET /activity
+Requires `X-API-Key` header. Returns the latest logged actions, newest first. `limit` is 1 to 500 (default 100).
+
+```json
+[{"time": "2026-12-30T18:52:19+05:30", "source": "assistant", "action": "open_app", "argument": "calc", "outcome": "done", "detail": ""}]
+```
+
+- `source`: `assistant` if the LLM asked, `api` if a client named the action directly
+- `outcome`: `asked`, `done`, `failed` or `refused`
+- `detail`: the reason, if it failed
+
 ### Shell commands
 
 The `shell` action supports a fixed set of commands. They are implemented in Python and behave the same on every OS:
@@ -156,6 +216,13 @@ A missing file gives a 200 response with `returncode` 1 and a message in `stderr
 - **File confinement**: `read_file`, plus the path arguments of `cat`, `type`, `ls` and `dir`, must resolve (symlinks followed) inside `FILES_ROOT`. `.env*` files and the `.git`, `.ssh`, `.aws`, `.gnupg` and `.venv` folders are always denied. Violations raise `PermissionError` (400). Relative paths start from `FILES_ROOT`.
 - **Constant-time key check**: `auth.py` compares API keys with `secrets.compare_digest`.
 - **App allow-list**: `open_app` only launches names in `ALLOWED_APPS` (or the default list). It also rejects shell metacharacters (`& | ; < > $ () {} ! " '`).
+- **Notes only add files**: approved notes are saved as new `.txt` files in `FILES_ROOT/Notes`. Characters that could form a path are removed from the title, and an existing file is never overwritten; the new one gets a number instead.
+- **File search**: only file names inside `FILES_ROOT` are searched, never contents. Hidden files and folders are skipped. A search stops after 20 results or about 5 seconds.
+- **Approval for LLM actions**: the LLM cannot open an app or save a note itself. The approval comes from the client, never from text the model writes, and the app is checked against the allow-list again when approved. A direct `open_app` request from a client needs no extra approval.
+- **No actions for the cloud**: only the local model gets tools, so file names are not sent to a cloud provider.
+- **Local turns stay local**: messages answered by the local model are never sent to the cloud as history. In `auto` mode, the cloud model therefore does not know what was said to the local one.
+- **Activity log**: every action is logged with its result, including blocked ones. Chat messages, replies, note text and file contents are not logged, but file names, app names and shell commands are. The log is kept on this computer and limited to two files of about 1 MB each. If it cannot be written, the action still runs.
+- **Running log**: `logs/kora.log` is a text file with starts and stops, how long each reply took, stopped and failed replies, refused requests, actions, and server crashes. Kora does not write chat text, note text or keys to it, but an error message from a provider or a crash could quote some. It is limited to two files of about 1 MB each. "Kora stopped" is missing if the process was killed. If the file cannot be opened, Kora runs without it.
 - **App verification**: On Windows, `open_app` uses `shutil.which()` to verify an app exists before launching. Missing apps and failed launches return 400.
 - **Error handling**: `routes.py` maps tool errors (`OSError`, including `FileNotFoundError` and `PermissionError`, and `ValueError`) to 400. LLM failures return 503 (no provider reachable or configured), 502 (the provider returned an error) or 504 (the model took longer than `LLM_TIMEOUT`).
 - Keep the server bound to localhost. Treat all action arguments as untrusted input. Do not expose `.env` or command output containing secrets.
@@ -222,6 +289,11 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 
 ## Architecture decisions
 
+- **Limited tool loop**: one message uses at most 3 model calls, and the last has no tools, so the model has to answer.
+- **Short conversation memory**: Ollama often gives models only 4096 tokens of context, so `memory.py` keeps the newest 10 turns, up to 4,000 characters in total. Up to 50 conversations are kept. Nothing is written to disk.
+- **The model learns each decision**: after Yes or No, the stored tool result is updated, so the model knows whether the app was really opened.
+- **Stopping a reply must stop the model**: Starlette leaves a streaming generator open after the client disconnects, so `_ReplyStream` in `routes.py` closes it. Otherwise the model keeps working and delays the next message.
+- **Approvals in memory**: simple, and a restart clears them. The server must run as a single process.
 - **Shell commands in Python**: a check is only reliable if nothing re-interprets the input afterwards. To add a command, write a function, register it in `_COMMANDS`, and pass every path through `safe_path`.
 - **One SDK for local and cloud**: Ollama exposes an OpenAI-compatible API, so the `openai` package is the client for both Ollama and the cloud API. Switching between them is only a `.env` change. In `auto` mode, fallback happens only on a connection error or a missing model (404). Other errors, such as a bad prompt, a rate limit or a slow reply, are returned as they are and don't silently switch providers. The Ollama client has retries turned off so the fallback happens quickly.
 - **FastAPI dependency injection for auth**: `require_api_key` is a reusable dependency — add it to any new route that needs protection.
@@ -234,7 +306,7 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 - [x] Connect `/chat` to AI model using configuration from `.env` (Ollama, gemma3:4b)
 - [x] Restructure project: separate models, agent, routes, and tools
 - [x] Set up GitHub Actions CI pipeline
-- [x] Comprehensive test suite: 139 tests across tools, agent, API, and auth
+- [x] Comprehensive test suite: 241 tests across tools, agent, API, auth, and logs
 - [x] Replace unrestricted shell execution with a safe command allow-list
 - [x] Harden `open_app`: reject shell metacharacters, verify apps on Windows
 - [x] Fix error handling: catch `TimeoutExpired`, `PermissionError`, `OSError` in routes
@@ -247,10 +319,17 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 - [x] Replace `run_shell` processes with Python functions (fixes the Windows and Linux path bypasses)
 - [x] Add an app allow-list, reject example API keys, add an LLM timeout
 - [x] Run CI on Windows as well as Ubuntu
+- [x] Let the local LLM open apps (with approval), list files and get the time
+- [x] Add a system prompt
+- [x] Add a simple web chat window with Yes/No approval buttons
+- [x] Add conversation memory
+- [x] Stream replies, with a Stop button
+- [x] Add an activity log
+- [x] Add a running log for errors, reply times and refused requests
+- [x] Let the LLM save notes (with approval) and find files by name
 
 ### Remaining
-- [ ] Let the LLM call tools, and add a system prompt and conversation memory (after the approval flow)
-- [ ] Add an explicit approval flow for powerful OS actions
-- [ ] Add structured logging
-- [ ] Add a simple desktop or web client
-- [ ] Add streaming responses for long-running assistant replies
+- [ ] Remember conversations and facts after a restart
+- [ ] Turn the web chat window into a desktop app
+- [ ] Allow actions with a cloud model, once everything works locally (needs a decision on what may leave the computer)
+- [ ] Read and analyse documents, using RAG (last, after the other stages)

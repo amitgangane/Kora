@@ -1,5 +1,6 @@
 """Small, local OS integrations used by the assistant."""
 
+import fnmatch
 import getpass
 import os
 import platform
@@ -7,6 +8,7 @@ import re
 import shutil
 import socket
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -19,12 +21,20 @@ _SHELL_UNSAFE_PATTERN = re.compile(r"[&|;<>`$(){}!\"'%^*?\[\]~\r\n]")
 
 # Apps open_app may launch when ALLOWED_APPS is not set.
 DEFAULT_ALLOWED_APPS = {
-    "notepad", "calc", "mspaint", "explorer",  # Windows
-    "calculator", "textedit", "safari",  # macOS
-    "firefox", "gedit", "gnome-calculator",  # Linux
+    "Windows": {"notepad", "calc", "mspaint", "explorer"},
+    "Darwin": {"calculator", "textedit", "safari"},
+    "Linux": {"firefox", "gedit", "gnome-calculator"},
 }
 
 MAX_READ_CHARS = 100_000
+
+NOTES_FOLDER = "Notes"
+MAX_NOTE_CHARS = 10_000
+# Names Windows reserves for devices, with or without an extension.
+_RESERVED_NAMES = re.compile(r"^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$", re.IGNORECASE)
+
+MAX_FOUND = 20
+MAX_SEARCH_SECONDS = 5
 
 # Files and folders that are never readable, even inside FILES_ROOT.
 _SECRET_FILE_PATTERN = re.compile(r"^\.env(\..*)?$", re.IGNORECASE)
@@ -61,11 +71,11 @@ def allowed_apps() -> set[str]:
         for name in (os.getenv("ALLOWED_APPS") or "").split(",")
         if name.strip()
     }
-    return configured or DEFAULT_ALLOWED_APPS
+    return configured or DEFAULT_ALLOWED_APPS.get(platform.system(), set())
 
 
-def open_app(app_name: str) -> dict[str, str]:
-    """Launch an allowed app. Raises if it is refused, missing or fails to start."""
+def check_app(app_name: str) -> str:
+    """Return the cleaned app name, or raise if open_app would refuse it."""
     app_name = app_name.strip()
     if not app_name:
         raise ValueError("App name cannot be empty")
@@ -79,7 +89,12 @@ def open_app(app_name: str) -> dict[str, str]:
             f"app not allowed: {app_name}. Permitted: {', '.join(sorted(allowed))}. "
             "Set ALLOWED_APPS to change this."
         )
+    return app_name
 
+
+def open_app(app_name: str) -> dict[str, str]:
+    """Launch an allowed app. Raises if it is refused, missing or fails to start."""
+    app_name = check_app(app_name)
     system = platform.system()
 
     if system == "Windows":
@@ -199,6 +214,93 @@ def _ls(name: str, args: list[str]) -> str:
         listing = "".join(_list_entry(entry, long) + "\n" for entry in entries)
         sections.append(f"{target}:\n{listing}" if len(paths) > 1 else listing)
     return "\n".join(sections)
+
+
+def list_files(path: str = ".") -> str:
+    """List a folder inside FILES_ROOT, without hidden files."""
+    folder = path.strip()
+    # Models often write "/" for the top folder.
+    return _ls("ls", ["." if folder in {"", "/"} else folder])
+
+
+def _is_hidden(name: str) -> bool:
+    return name.startswith(".") or name.lower() in _BLOCKED_DIRS
+
+
+def find_files(name: str) -> tuple[list[str], bool]:
+    """Search FILES_ROOT by file name.
+
+    Matches names containing every word of `name`, or a pattern such as *.pdf.
+    Returns the paths and whether the search was complete. Hidden files and
+    folders are skipped, and links to other folders are not followed.
+    """
+    query = name.strip().lower()
+    if not query:
+        raise ValueError("file name cannot be empty")
+    is_pattern = "*" in query or "?" in query
+    words = query.split()
+
+    root = files_root()
+    deadline = time.monotonic() + MAX_SEARCH_SECONDS
+    found: list[str] = []
+    for folder, subfolders, files in os.walk(root):
+        subfolders[:] = sorted(s for s in subfolders if not _is_hidden(s))
+        for file in sorted(files):
+            lowered = file.lower()
+            if is_pattern:
+                matches = fnmatch.fnmatchcase(lowered, query)
+            else:
+                matches = all(word in lowered for word in words)
+            if matches and not _is_hidden(file):
+                if len(found) == MAX_FOUND:
+                    return found, False
+                found.append((Path(folder) / file).relative_to(root).as_posix())
+        if time.monotonic() > deadline:
+            return found, False
+    return found, True
+
+
+def _note_paths(title: str):
+    """Possible paths for a note, best first: Title.txt, Title (2).txt, ..."""
+    # Drop characters that are not allowed in file names or could form a path.
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]+', " ", title)
+    name = " ".join(name.split())[:60].strip(" .")
+    if not name:
+        raise ValueError("the note needs a title")
+    if _RESERVED_NAMES.match(name):
+        name = f"Note {name}"
+    for number in range(1, 100):
+        suffix = f" ({number})" if number > 1 else ""
+        yield safe_path(f"{NOTES_FOLDER}/{name}{suffix}.txt")
+    raise ValueError(f"too many notes are called {name}")
+
+
+def _relative(path: Path) -> str:
+    return path.relative_to(files_root()).as_posix()
+
+
+def check_note(title: str, text: str) -> str:
+    """Return the path a note would get, or raise if create_note would refuse it."""
+    if not text.strip():
+        raise ValueError("the note is empty")
+    if len(text) > MAX_NOTE_CHARS:
+        raise ValueError(f"the note is longer than {MAX_NOTE_CHARS} characters")
+    return next(_relative(path) for path in _note_paths(title) if not path.exists())
+
+
+def create_note(title: str, text: str) -> str:
+    """Save a new text file in the Notes folder and return its path."""
+    check_note(title, text)
+    for path in _note_paths(title):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            # "x" fails if the file exists, so a note is never overwritten.
+            with path.open("x", encoding="utf-8") as file:
+                file.write(text.rstrip() + "\n")
+        except FileExistsError:
+            continue
+        return _relative(path)
+    raise ValueError("could not find a free name for the note")
 
 
 _COMMANDS = {
