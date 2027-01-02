@@ -52,7 +52,7 @@ def allow(monkeypatch):
 
 
 @pytest.mark.parametrize("name", ["powershell", "cmd", "C:\\tools\\notepad", "../notepad"])
-@patch("backend.tools.subprocess.Popen")
+@patch("backend.tools.apps.subprocess.Popen")
 def test_open_app_not_in_allow_list(mock_popen, name, monkeypatch):
     monkeypatch.delenv("ALLOWED_APPS", raising=False)
     with pytest.raises(PermissionError, match="app not allowed"):
@@ -60,8 +60,8 @@ def test_open_app_not_in_allow_list(mock_popen, name, monkeypatch):
     mock_popen.assert_not_called()
 
 
-@patch("backend.tools.subprocess.Popen")
-@patch("backend.tools.platform.system", return_value="Linux")
+@patch("backend.tools.apps.subprocess.Popen")
+@patch("backend.tools.apps.platform.system", return_value="Linux")
 def test_open_app_allow_list_from_env(mock_system, mock_popen, allow):
     allow("Code, vlc")
     assert open_app("code")["status"] == "launch_requested"
@@ -71,9 +71,9 @@ def test_open_app_allow_list_from_env(mock_system, mock_popen, allow):
 
 # --- open_app: platform commands (mocked) ---
 
-@patch("backend.tools.subprocess.Popen")
-@patch("backend.tools.shutil.which", return_value="C:\\Windows\\notepad.exe")
-@patch("backend.tools.platform.system", return_value="Windows")
+@patch("backend.tools.apps.subprocess.Popen")
+@patch("backend.tools.apps.shutil.which", return_value="C:\\Windows\\notepad.exe")
+@patch("backend.tools.apps.platform.system", return_value="Windows")
 def test_open_app_windows_uses_resolved_path(mock_sys, mock_which, mock_popen, allow):
     allow("notepad")
     result = open_app("notepad")
@@ -87,16 +87,16 @@ def test_open_app_windows_uses_resolved_path(mock_sys, mock_which, mock_popen, a
     assert result == {"app": "notepad", "status": "launch_requested"}
 
 
-@patch("backend.tools.shutil.which", return_value=None)
-@patch("backend.tools.platform.system", return_value="Windows")
+@patch("backend.tools.apps.shutil.which", return_value=None)
+@patch("backend.tools.apps.platform.system", return_value="Windows")
 def test_open_app_windows_missing_app(mock_sys, mock_which, allow):
     allow("fakexyz")
     with pytest.raises(FileNotFoundError, match="app not found"):
         open_app("fakexyz")
 
 
-@patch("backend.tools.subprocess.Popen")
-@patch("backend.tools.platform.system", return_value="Darwin")
+@patch("backend.tools.apps.subprocess.Popen")
+@patch("backend.tools.apps.platform.system", return_value="Darwin")
 def test_open_app_macos_command(mock_system, mock_popen, allow):
     allow("safari")
     result = open_app("Safari")
@@ -109,8 +109,8 @@ def test_open_app_macos_command(mock_system, mock_popen, allow):
     assert result == {"app": "Safari", "status": "launch_requested"}
 
 
-@patch("backend.tools.subprocess.Popen")
-@patch("backend.tools.platform.system", return_value="Linux")
+@patch("backend.tools.apps.subprocess.Popen")
+@patch("backend.tools.apps.platform.system", return_value="Linux")
 def test_open_app_linux_command(mock_system, mock_popen, allow):
     allow("firefox")
     result = open_app("firefox")
@@ -123,15 +123,15 @@ def test_open_app_linux_command(mock_system, mock_popen, allow):
     assert result == {"app": "firefox", "status": "launch_requested"}
 
 
-@patch("backend.tools.platform.system", return_value="FreeBSD")
+@patch("backend.tools.apps.platform.system", return_value="FreeBSD")
 def test_open_app_unsupported_os(mock_system, allow):
     allow("anything")
     with pytest.raises(OSError, match="Unsupported"):
         open_app("anything")
 
 
-@patch("backend.tools.subprocess.Popen", side_effect=OSError("not found"))
-@patch("backend.tools.platform.system", return_value="Linux")
+@patch("backend.tools.apps.subprocess.Popen", side_effect=OSError("not found"))
+@patch("backend.tools.apps.platform.system", return_value="Linux")
 def test_open_app_launch_failure_raises(mock_system, mock_popen, allow):
     allow("badapp")
     with pytest.raises(OSError, match="not found"):
@@ -272,7 +272,7 @@ def test_run_shell_rejects_injection(injection):
 @pytest.mark.parametrize("system", ["Windows", "Linux"])
 def test_run_shell_never_starts_a_process(root, system):
     (root / "a.txt").write_text("x")
-    with patch("backend.tools.platform.system", return_value=system), \
+    with patch("backend.tools.apps.platform.system", return_value=system), \
          patch("subprocess.Popen", side_effect=AssertionError("started a process")):
         for command in ("echo hi", "date", "whoami", "hostname", "pwd",
                         "ls -la", "dir /b", "cat a.txt", "type a.txt"):

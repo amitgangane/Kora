@@ -1,10 +1,6 @@
 "use strict";
 
 const KEY = "kora-api-key";
-const APP_NAMES = {
-  calc: "Calculator", mspaint: "Paint", notepad: "Notepad", explorer: "File Explorer",
-};
-const appName = (app) => APP_NAMES[app.toLowerCase()] ?? app;
 const $ = (id) => document.getElementById(id);
 const messages = $("messages");
 let conversationId = null; // the server's memory of this chat
@@ -94,9 +90,7 @@ function showError(error) {
 }
 
 function addChoices(approval) {
-  const isNote = approval.action === "create_note";
-  const name = appName(approval.argument);
-  if (isNote) add("note", approval.content);
+  if (approval.content) add("note", approval.content);
   const row = document.createElement("div");
   row.className = "choices";
   const choose = (label, approve) => {
@@ -109,9 +103,8 @@ function addChoices(approval) {
       add("user", label);
       try {
         const id = encodeURIComponent(approval.id);
-        const { reply } = await (await request(`/approvals/${id}`, { approve })).json();
-        const appReply = approve ? `Opening ${name}.` : `OK, I won't open ${name}.`;
-        add("kora", isNote ? reply : appReply);
+        const data = await (await request(`/approvals/${id}`, { approve })).json();
+        add("kora", data.display_reply || data.reply);
       } catch (error) {
         showError(error);
       }
@@ -119,7 +112,7 @@ function addChoices(approval) {
     });
     row.append(button);
   };
-  choose(isNote ? "Yes, save it" : `Yes, open ${name}`, true);
+  choose(approval.yes_label || "Yes", true);
   choose("No", false);
   messages.append(row);
   messages.scrollTop = messages.scrollHeight;
@@ -193,19 +186,6 @@ function finish() {
   if (!$("chat").hidden) $("message").focus();
 }
 
-function describe({ action, argument }) {
-  if (action === "open_app") return `Open ${appName(argument)}`;
-  if (action === "list_files") {
-    return [".", "/", ""].includes(argument) ? "List your files" : `List files in ${argument}`;
-  }
-  if (action === "find_files") return `Find “${argument}”`;
-  if (action === "create_note") return `Save note ${argument}`;
-  if (action === "get_date_time") return "Check the date and time";
-  if (action === "read_file") return `Read ${argument}`;
-  if (action === "shell") return `Run “${argument}”`;
-  return `${action} ${argument}`;
-}
-
 const OUTCOMES = {
   asked: "Asked for your approval", done: "Done", failed: "Failed", refused: "You said no",
 };
@@ -223,7 +203,7 @@ $("show-activity").addEventListener("click", async () => {
     for (const entry of entries) {
       const item = document.createElement("li");
       const info = document.createElement("small");
-      item.textContent = describe(entry);
+      item.textContent = entry.label;
       const outcome = OUTCOMES[entry.outcome] ?? entry.outcome;
       const via = entry.source === "api" ? " · requested directly, not in chat" : "";
       info.textContent = `${new Date(entry.time).toLocaleString()} · ${outcome}${via}`;

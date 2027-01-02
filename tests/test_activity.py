@@ -35,8 +35,8 @@ def _action(action, argument):
 
 
 @pytest.mark.parametrize("approve, outcome", [(True, "done"), (False, "refused")])
-@patch("backend.tools.subprocess.Popen")
-@patch("backend.tools.shutil.which", return_value="calc.exe")
+@patch("backend.tools.apps.subprocess.Popen")
+@patch("backend.tools.apps.shutil.which", return_value="calc.exe")
 def test_request_and_decision_are_logged(mock_which, mock_popen, approve, outcome):
     pending = []
     _run_tool("open_app", '{"app_name": "calc"}', pending, {})
@@ -46,8 +46,8 @@ def test_request_and_decision_are_logged(mock_which, mock_popen, approve, outcom
     ]
 
 
-@patch("backend.tools.shutil.which", return_value="calc.exe")
-@patch("backend.tools.subprocess.Popen", side_effect=OSError("broken"))
+@patch("backend.tools.apps.shutil.which", return_value="calc.exe")
+@patch("backend.tools.apps.subprocess.Popen", side_effect=OSError("broken"))
 def test_failed_launch_is_logged(mock_popen, mock_which):
     item = approvals.add("open_app", "calc")
     client.post(f"/approvals/{item.id}", json={"approve": True}, headers=HEADERS)

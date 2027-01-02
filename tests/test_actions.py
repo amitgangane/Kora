@@ -53,8 +53,8 @@ def model():
     """The mocked completions call. Set side_effect to the model's answers."""
     create = MagicMock()
     with patch("backend.agent.get_client") as get_client, \
-         patch("backend.tools.subprocess.Popen") as popen, \
-         patch("backend.tools.shutil.which", return_value="app.exe"):
+         patch("backend.tools.apps.subprocess.Popen") as popen, \
+         patch("backend.tools.apps.shutil.which", return_value="app.exe"):
         get_client.return_value.chat.completions.create = create
         create.popen = popen
         yield create
