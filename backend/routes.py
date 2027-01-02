@@ -3,7 +3,6 @@
 import json
 import time
 from collections.abc import Callable, Generator
-from pathlib import PurePosixPath
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -21,7 +20,7 @@ from backend.models import (
     ChatResponse,
     MessageRequest,
 )
-from backend.tools import create_note, open_app, read_file, run_shell
+from backend.tools import registry
 
 router = APIRouter()
 
@@ -29,17 +28,6 @@ router = APIRouter()
 @router.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
-
-
-def _perform(action: str, argument: str) -> Any:
-    """Actions a client can name directly in /chat."""
-    if action == "open_app":
-        return open_app(argument)
-    if action == "read_file":
-        return read_file(argument)
-    if action == "shell":
-        return run_shell(argument)
-    raise ValueError(f"unknown action: {action}")
 
 
 def _log_failures(source: str, action: str, argument: str, run: Callable[[], Any]) -> Any:
@@ -53,31 +41,31 @@ def _log_failures(source: str, action: str, argument: str, run: Callable[[], Any
 
 
 def _run_direct(action: str, argument: str) -> Any:
-    result = _log_failures("api", action, argument, lambda: _perform(action, argument))
-    if action == "shell" and result["returncode"] != 0:
-        activity.record("api", action, argument, "failed", result["stderr"].strip())
-    else:
+    """Run an action a client named in /chat."""
+    tool = registry.get(action)
+
+    def run() -> Any:
+        if tool is None or not tool.direct:
+            raise ValueError(f"unknown action: {action}")
+        return tool.run({tool.main: argument})
+
+    result = _log_failures("api", action, argument, run)
+    failure = tool.failure(result)
+    if failure is None:
         activity.record("api", action, argument, "done")
+    else:
+        activity.record("api", action, argument, "failed", failure)
     return result
 
 
-def _run_approved(item: approvals.PendingAction) -> tuple[str, Any]:
-    """Run an approved action. Returns (reply, result)."""
-    if item.action == "create_note":
-        title = PurePosixPath(item.argument).stem
-        path = _log_failures(
-            "assistant", item.action, item.argument, lambda: create_note(title, item.content)
-        )
-        activity.record("assistant", item.action, path, "done")
-        item.tool_message["content"] = f"The user approved. The note was saved as {path}."
-        return f"Saved as {path}.", {"path": path}
-
-    result = _log_failures(
-        "assistant", item.action, item.argument, lambda: open_app(item.argument)
-    )
-    activity.record("assistant", item.action, item.argument, "done")
-    item.tool_message["content"] = f"The user approved. {item.argument} was opened."
-    return f"Opening {item.argument}.", result
+def _run_approved(item: approvals.PendingAction) -> tuple[registry.Outcome, Any]:
+    """Run an approved action. Returns (outcome, result)."""
+    tool = registry.get(item.action)
+    args = item.args or {tool.main: item.argument}
+    result = _log_failures("assistant", item.action, item.argument, lambda: tool.run(args))
+    outcome = tool.ask.done(item.argument, result)
+    activity.record("assistant", item.action, outcome.argument or item.argument, "done")
+    return outcome, result
 
 
 class _ReplyStream(StreamingResponse):
@@ -124,7 +112,13 @@ def _finish(conversation_id: str, answer: AgentReply) -> ChatResponse:
         reply=answer.reply,
         conversation_id=conversation_id,
         approvals=[
-            Approval(id=item.id, action=item.action, argument=item.argument, content=item.content)
+            Approval(
+                id=item.id,
+                action=item.action,
+                argument=item.argument,
+                content=item.content,
+                yes_label=registry.get(item.action).ask.yes_label(item.argument),
+            )
             for item in answer.approvals
         ],
     )
@@ -197,17 +191,18 @@ def decide(
         raise HTTPException(status_code=404, detail="approval not found, already used or expired")
     if not decision.approve:
         activity.record("assistant", item.action, item.argument, "refused")
-        if item.action == "create_note":
-            item.tool_message["content"] = "The user said no. The note was not saved."
-            return ChatResponse(reply="OK, I didn't save the note.")
-        item.tool_message["content"] = f"The user said no. {item.argument} was not opened."
-        return ChatResponse(reply=f"OK, I won't open {item.argument}.")
-    try:
-        reply, result = _run_approved(item)
-    except HTTPException as exc:
-        item.tool_message["content"] = f"The user approved, but it failed: {exc.detail}"
-        raise
-    return ChatResponse(reply=reply, result=result)
+        outcome, result = registry.get(item.action).ask.refused(item.argument), None
+        item.tool_message["content"] = f"The user said no. {outcome.for_model}"
+    else:
+        try:
+            outcome, result = _run_approved(item)
+        except HTTPException as exc:
+            item.tool_message["content"] = f"The user approved, but it failed: {exc.detail}"
+            raise
+        item.tool_message["content"] = f"The user approved. {outcome.for_model}"
+    return ChatResponse(
+        reply=outcome.reply, display_reply=outcome.display or outcome.reply, result=result
+    )
 
 
 @router.get("/activity")
@@ -215,4 +210,7 @@ def recent_activity(
     limit: int = Query(100, ge=1, le=500), _key: str = Depends(require_api_key)
 ) -> list[dict[str, Any]]:
     """What Kora did lately, newest first."""
-    return activity.recent(limit)
+    return [
+        {**entry, "label": registry.label(entry.get("action", ""), entry.get("argument", ""))}
+        for entry in activity.recent(limit)
+    ]

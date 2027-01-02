@@ -16,7 +16,7 @@ import time
 
 from openai import OpenAI, OpenAIError
 
-from backend.agent import SYSTEM_PROMPT, TOOLS_PROMPT, tool_definitions
+from backend.agent import SYSTEM_PROMPT, tool_definitions, tools_prompt
 
 ROOT = r"(\.|\./|/|)"
 
@@ -97,7 +97,7 @@ def main() -> None:
                 message = client.chat.completions.create(
                     model=args.model,
                     messages=[
-                        {"role": "system", "content": SYSTEM_PROMPT + TOOLS_PROMPT},
+                        {"role": "system", "content": SYSTEM_PROMPT + tools_prompt()},
                         {"role": "user", "content": request},
                     ],
                     tools=tool_definitions(),

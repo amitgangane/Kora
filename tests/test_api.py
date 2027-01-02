@@ -112,7 +112,7 @@ def test_chat_unknown_action():
 
 
 def test_chat_open_app_action():
-    with _auth(), patch("backend.routes.open_app", return_value={"app": "calc", "status": "launch_requested"}):
+    with _auth(), patch("backend.tools.apps.open_app", return_value={"app": "calc", "status": "launch_requested"}):
         response = client.post(
             "/chat",
             json={"message": "open calc", "action": "open_app", "argument": "calc"},
@@ -123,7 +123,7 @@ def test_chat_open_app_action():
 
 
 def test_chat_read_file_action():
-    with _auth(), patch("backend.routes.read_file", return_value="file content here"):
+    with _auth(), patch("backend.tools.files.read_file", return_value="file content here"):
         response = client.post(
             "/chat",
             json={"message": "read", "action": "read_file", "argument": "test.txt"},
@@ -134,7 +134,7 @@ def test_chat_read_file_action():
 
 
 def test_chat_shell_action():
-    with _auth(), patch("backend.routes.run_shell", return_value={"returncode": 0, "stdout": "ok", "stderr": "", "command": "echo ok"}):
+    with _auth(), patch("backend.tools.system.run_shell", return_value={"returncode": 0, "stdout": "ok", "stderr": "", "command": "echo ok"}):
         response = client.post(
             "/chat",
             json={"message": "run", "action": "shell", "argument": "echo ok"},
@@ -145,7 +145,7 @@ def test_chat_shell_action():
 
 
 def test_chat_action_tool_error_returns_400():
-    with _auth(), patch("backend.routes.read_file", side_effect=FileNotFoundError("file not found: /x")):
+    with _auth(), patch("backend.tools.files.read_file", side_effect=FileNotFoundError("file not found: /x")):
         response = client.post(
             "/chat",
             json={"message": "read", "action": "read_file", "argument": "/x"},
@@ -156,7 +156,7 @@ def test_chat_action_tool_error_returns_400():
 
 
 def test_chat_action_permission_error_returns_400():
-    with _auth(), patch("backend.routes.read_file", side_effect=PermissionError("access denied")):
+    with _auth(), patch("backend.tools.files.read_file", side_effect=PermissionError("access denied")):
         response = client.post(
             "/chat",
             json={"message": "read", "action": "read_file", "argument": "/etc/shadow"},
@@ -167,7 +167,7 @@ def test_chat_action_permission_error_returns_400():
 
 
 def test_chat_action_os_error_returns_400():
-    with _auth(), patch("backend.routes.open_app", side_effect=OSError("Unsupported operating system")):
+    with _auth(), patch("backend.tools.apps.open_app", side_effect=OSError("Unsupported operating system")):
         response = client.post(
             "/chat",
             json={"message": "open", "action": "open_app", "argument": "app"},
@@ -178,7 +178,7 @@ def test_chat_action_os_error_returns_400():
 
 
 def test_chat_open_app_failure_is_not_reported_as_success():
-    with _auth(), patch("backend.routes.open_app", side_effect=FileNotFoundError("app not found: calc")):
+    with _auth(), patch("backend.tools.apps.open_app", side_effect=FileNotFoundError("app not found: calc")):
         response = client.post(
             "/chat",
             json={"message": "open", "action": "open_app", "argument": "calc"},

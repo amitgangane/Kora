@@ -10,6 +10,7 @@ There are two ways to run an action. A client can name one directly with `action
 Kora/
 ├── .env                  — local config: LLM provider, models, keys (never commit)
 ├── .env.example          — template for .env
+├── DESIGN.md             — the goal, the rules to keep, and what is planned
 ├── PROGRESS.md           — progress log: status, history, problems faced, decisions
 ├── requirements.txt      — Python dependencies (fastapi, uvicorn, pydantic, openai, python-dotenv)
 ├── backend/
@@ -22,7 +23,12 @@ Kora/
 │   ├── applog.py         — running log: starts, reply times, actions, errors, in logs/kora.log
 │   ├── approvals.py      — actions waiting for the user's yes or no (in memory)
 │   ├── auth.py           — API key auth: X-API-Key header, FastAPI dependency injection
-│   ├── tools.py          — OS tools: open_app (allow-list), read_file + run_shell (confined to FILES_ROOT)
+│   ├── tools/            — every tool, each defined once
+│   │   ├── registry.py   — what a tool is, its risk level, and the list of tools
+│   │   ├── apps.py       — open_app (allow-list)
+│   │   ├── files.py      — list_files, find_files, read_file (confined to FILES_ROOT)
+│   │   ├── notes.py      — create_note (only adds files)
+│   │   └── system.py     — get_date_time, and the shell commands written in Python
 │   └── routes.py         — Endpoints: GET /health (open), POST /chat, /chat/stream, /approvals/{id} and GET /activity (auth required)
 ├── .github/
 │   └── workflows/
@@ -34,6 +40,7 @@ Kora/
     ├── test_applog.py    — the running log, and what must not be in it
     ├── test_activity.py  — what is logged, and what must not be
     ├── test_actions.py   — LLM tool calls, approvals, conversation memory and streaming, mocked LLM
+    ├── test_registry.py  — a new tool needs one definition; unsafe definitions are refused
     ├── test_tools.py     — app allow-list, injection rejection, path confinement
     ├── test_agent.py     — mocked OpenAI client, provider selection, local→cloud fallback, timeouts
     ├── test_auth.py      — 401 no key, 403 wrong key, 200 valid key, 500 unconfigured or example key
@@ -100,7 +107,7 @@ Values in `.env` replace variables already set in the terminal. Restart the serv
 - `LLM_API_BASE_URL`, `LLM_API_KEY` and `LLM_API_MODEL`: the cloud provider settings. Any OpenAI-compatible endpoint works. The URL defaults to OpenAI. The key and model are required for `api` mode, and for `auto` mode to have a fallback.
 - `FILES_ROOT`: the only folder `read_file` and `run_shell` may read or list.
 - `LOG_DIR`: folder for both logs (default: `logs/` in the project, ignored by git).
-- `ALLOWED_APPS`: comma-separated names `open_app` may launch, case-insensitive. It replaces the default list (`DEFAULT_ALLOWED_APPS` in `tools.py`).
+- `ALLOWED_APPS`: comma-separated names `open_app` may launch, case-insensitive. It replaces the default list (`DEFAULT_ALLOWED_APPS` in `tools/apps.py`).
 
 In `api` mode, and when `auto` falls back, chat messages leave the machine and go to the cloud provider. OS actions always run locally.
 
@@ -168,10 +175,10 @@ Ignore blank lines. Closing the connection stops the model, and the unfinished e
 Requires `X-API-Key` header. When the LLM wants to open an app or save a note, `/chat` does not do it. It returns an approval:
 
 ```json
-{"reply": "Open calc?", "result": null, "approvals": [{"id": "...", "action": "open_app", "argument": "calc", "content": ""}]}
+{"reply": "Open calc?", "result": null, "approvals": [{"id": "...", "action": "open_app", "argument": "calc", "content": "", "yes_label": "Yes, open Calculator"}]}
 ```
 
-For a note, `action` is `create_note`, `argument` is the file it will be saved as, and `content` is its text.
+For a note, `action` is `create_note`, `argument` is the file it will be saved as, and `content` is its text. `yes_label` is the text for the Yes button.
 
 Send the user's decision with that id, using `true` to go ahead or `false` to refuse:
 
@@ -182,18 +189,21 @@ curl -X POST http://127.0.0.1:8000/approvals/THE_ID \
   -d "{\"approve\": true}"
 ```
 
+The response has `reply`, and `display_reply` with friendlier names for the chat window.
+
 An approval works once and expires after 5 minutes. After that, the response is 404. Typing "yes" in the chat does not approve anything.
 
 ### GET /activity
 Requires `X-API-Key` header. Returns the latest logged actions, newest first. `limit` is 1 to 500 (default 100).
 
 ```json
-[{"time": "2026-12-30T18:52:19+05:30", "source": "assistant", "action": "open_app", "argument": "calc", "outcome": "done", "detail": ""}]
+[{"time": "2026-12-30T18:52:19+05:30", "source": "assistant", "action": "open_app", "argument": "calc", "outcome": "done", "detail": "", "label": "Open Calculator"}]
 ```
 
 - `source`: `assistant` if the LLM asked, `api` if a client named the action directly
 - `outcome`: `asked`, `done`, `failed` or `refused`
 - `detail`: the reason, if it failed
+- `label`: a readable description, added when the log is read and not stored in it
 
 ### Shell commands
 
@@ -235,7 +245,7 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 
 - **Problem**: `type a.txt,.env` printed `.env`, including its API keys. `type a.txt,..\outside.txt` read a file outside `FILES_ROOT`.
 - **Cause**: two parsers disagreed. `safe_path` saw one harmless filename, `a.txt,.env`. The command then went to `cmd /c`, which treats a comma as a separator and opened two files.
-- **Fix**: `run_shell` no longer starts any process. All nine commands are Python functions in `tools.py`, and the path that is checked is the path that is opened. Blocking the comma alone would have fixed this case but left `cmd`'s other parsing rules in play.
+- **Fix**: `run_shell` no longer starts any process. All nine commands are Python functions (now in `tools/system.py`), and the path that is checked is the path that is opened. Blocking the comma alone would have fixed this case but left `cmd`'s other parsing rules in play.
 
 ### 2. `shell` skipped the path check for arguments starting with `/` (Windows)
 
@@ -287,14 +297,26 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 - Apps outside the default list must be added to `ALLOWED_APPS`.
 - `shell` output is plainer than the real commands, and options such as `ls -R` and `dir /s` are no longer available.
 
+## Adding a tool
+
+Write the function in a module in `backend/tools/`, then call `register(Tool(...))` below it. The agent, routes and chat window need no changes. A new module also needs an import in `backend/tools/__init__.py`.
+
+- `risk` is required. `Risk.SAFE` runs straight away, so use it only for tools that look at things. `Risk.ASK` is for anything that opens, adds or changes something, and needs `ask=Ask(...)` with the approval texts.
+- `ask.prepare` checks the request before the user sees it. `run` must check again, because things can change before the click.
+- `main` is the parameter that may be logged. Never choose one that can hold private text.
+- `for_model` offers the tool to the model. `direct` allows it as `action` in `POST /chat`, where no approval is asked. Both are off by default.
+
+`tests/test_registry.py` has a complete example, and a list of the tools that need approval to update.
+
 ## Architecture decisions
 
+- **One definition per tool**: shared code must not mention a particular tool, so adding one cannot miss a place. A test checks this.
 - **Limited tool loop**: one message uses at most 3 model calls, and the last has no tools, so the model has to answer.
 - **Short conversation memory**: Ollama often gives models only 4096 tokens of context, so `memory.py` keeps the newest 10 turns, up to 4,000 characters in total. Up to 50 conversations are kept. Nothing is written to disk.
 - **The model learns each decision**: after Yes or No, the stored tool result is updated, so the model knows whether the app was really opened.
 - **Stopping a reply must stop the model**: Starlette leaves a streaming generator open after the client disconnects, so `_ReplyStream` in `routes.py` closes it. Otherwise the model keeps working and delays the next message.
 - **Approvals in memory**: simple, and a restart clears them. The server must run as a single process.
-- **Shell commands in Python**: a check is only reliable if nothing re-interprets the input afterwards. To add a command, write a function, register it in `_COMMANDS`, and pass every path through `safe_path`.
+- **Shell commands in Python**: a check is only reliable if nothing re-interprets the input afterwards. To add a command, write a function, register it in `_COMMANDS` in `tools/system.py`, and pass every path through `safe_path`.
 - **One SDK for local and cloud**: Ollama exposes an OpenAI-compatible API, so the `openai` package is the client for both Ollama and the cloud API. Switching between them is only a `.env` change. In `auto` mode, fallback happens only on a connection error or a missing model (404). Other errors, such as a bad prompt, a rate limit or a slow reply, are returned as they are and don't silently switch providers. The Ollama client has retries turned off so the fallback happens quickly.
 - **FastAPI dependency injection for auth**: `require_api_key` is a reusable dependency — add it to any new route that needs protection.
 - **Mocked tests everywhere**: All tests run without Ollama, without launching real apps, and on any OS. CI uses Ubuntu and Windows; local dev is Windows.
@@ -306,7 +328,7 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 - [x] Connect `/chat` to AI model using configuration from `.env` (Ollama, gemma3:4b)
 - [x] Restructure project: separate models, agent, routes, and tools
 - [x] Set up GitHub Actions CI pipeline
-- [x] Comprehensive test suite: 241 tests across tools, agent, API, auth, and logs
+- [x] Comprehensive test suite: 259 tests across tools, registry, agent, API, auth, and logs
 - [x] Replace unrestricted shell execution with a safe command allow-list
 - [x] Harden `open_app`: reject shell metacharacters, verify apps on Windows
 - [x] Fix error handling: catch `TimeoutExpired`, `PermissionError`, `OSError` in routes
@@ -327,8 +349,12 @@ A review found the problems below. Each entry covers what was wrong, why it happ
 - [x] Add an activity log
 - [x] Add a running log for errors, reply times and refused requests
 - [x] Let the LLM save notes (with approval) and find files by name
+- [x] Define each tool once, in a registry
 
 ### Remaining
+
+The full plan and its order are in `DESIGN.md`.
+
 - [ ] Remember conversations and facts after a restart
 - [ ] Turn the web chat window into a desktop app
 - [ ] Allow actions with a cloud model, once everything works locally (needs a decision on what may leave the computer)

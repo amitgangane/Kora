@@ -8,16 +8,17 @@ LLM_PROVIDER picks which one to use:
 - "auto": try Ollama first; if it is unreachable or the model is not
   pulled, fall back to the cloud API.
 
-The local model may also request a few actions. Harmless ones run right away;
-opening an app only creates an approval for the user to accept or refuse. The
-cloud API gets no actions, so nothing about local files is sent to it.
+The local model may also request tools. Safe ones run right away; the others
+only create an approval for the user to accept or refuse. The cloud API gets no
+tools, so nothing about local files is sent to it.
+
+Nothing here is about a particular tool: see backend/tools/registry.py.
 """
 
 import json
 import os
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
 
 import httpx
 from openai import (
@@ -32,38 +33,15 @@ from backend import activity, approvals
 from backend.applog import log
 from backend.approvals import PendingAction
 from backend.memory import Turn
-from backend.tools import allowed_apps, check_app, check_note, find_files, list_files
+from backend.tools import registry
+from backend.tools.registry import Risk
 
 DEFAULT_TIMEOUT_SECONDS = 120.0
 CONNECT_TIMEOUT_SECONDS = 5.0
 
 SYSTEM_PROMPT = "You are Kora, a desktop assistant on the user's own computer."
-TOOLS_PROMPT = (
-    " Use a tool only when the request needs one of them. Otherwise answer directly."
-    " If no tool can do what is asked, say so. Never claim an app was opened"
-    " or a note was saved: the user has to approve it first."
-    " Earlier tool results may be out of date, so call the tool again when asked again."
-)
-NO_TOOLS_PROMPT = (
-    " You can only chat. You cannot open apps, see files, or know the current date or time."
-    " If asked for any of these, say you cannot do it. Never pretend that you did."
-)
-
 # Model calls per message. The last one gets no tools, so it has to answer.
 MAX_ROUNDS = 3
-# Local models have a small context window, so long listings are cut.
-MAX_TOOL_CHARS = 2000
-
-# The argument that goes in the activity log. Note text must stay out of it.
-LOGGED_ARGUMENT = {
-    "open_app": "app_name", "list_files": "path", "find_files": "name", "create_note": "title",
-}
-
-TOOL_STATUS = {
-    "find_files": "Searching your files…",
-    "list_files": "Looking at your files…",
-    "get_date_time": "Checking the time…",
-}
 
 VALID_PROVIDERS = {"ollama", "api", "auto"}
 
@@ -178,87 +156,78 @@ def get_client(provider: Provider) -> OpenAI:
     )
 
 
-def _tool(name: str, description: str, /, **params: str) -> dict:
-    return {
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": description,
-            "parameters": {
-                "type": "object",
-                "properties": {k: {"type": "string", "description": v} for k, v in params.items()},
-                "required": list(params),
-            },
-        },
-    }
+def tools_prompt() -> str:
+    """Added to the system prompt for a model that gets tools."""
+    claims = " or ".join(tool.ask.never_claim for tool in registry.for_model() if tool.ask)
+    never = f" Never claim {claims}: the user has to approve it first." if claims else ""
+    return (
+        " Use a tool only when the request needs one of them. Otherwise answer directly."
+        f" If no tool can do what is asked, say so.{never}"
+        " Earlier tool results may be out of date, so call the tool again when asked again."
+    )
+
+
+def no_tools_prompt() -> str:
+    """Added to the system prompt for a model that can only chat."""
+    *most, last = [tool.cannot for tool in registry.for_model() if tool.cannot] or ["use tools"]
+    cannot = f"{', '.join(most)}, or {last}" if most else last
+    return (
+        f" You can only chat. You cannot {cannot}."
+        " If asked for any of these, say you cannot do it. Never pretend that you did."
+    )
 
 
 def tool_definitions() -> list[dict]:
-    """Actions the local model may request."""
-    return [
-        _tool("open_app", "Open a desktop application.",
-              app_name=f"Executable name, one of: {', '.join(sorted(allowed_apps()))}"),
-        _tool("list_files", "List the files in a folder.",
-              path="Folder relative to the files folder. Use . for the folder itself"),
-        _tool("find_files", "Find files by name, in all folders.",
-              name="Part of the file name, or a pattern such as *.pdf"),
-        _tool("create_note", "Save a new note as a text file.",
-              title="Short title, used as the file name",
-              text="The full text of the note"),
-        _tool("get_date_time", "Get the current date and time."),
-    ]
+    """Tools the local model may request."""
+    return [tool.definition() for tool in registry.for_model()]
 
 
 def _run_tool(
     name: str, arguments: str, pending: list[PendingAction], tool_message: dict
 ) -> str:
     """Handle one tool call and return the text the model sees."""
+    tool = registry.get(name)
     argument = ""
     try:
         args = json.loads(arguments or "{}")
         if not isinstance(args, dict):
             raise ValueError("arguments must be an object")
-        argument = str(args.get(LOGGED_ARGUMENT.get(name, ""), ""))
-        if name == "open_app":
-            app = check_app(str(args.get("app_name", "")))
-            if app.lower() in {p.argument.lower() for p in pending if p.action == name}:
-                return "Already waiting for the user's approval."
-            pending.append(approvals.add(name, app, tool_message))
-            activity.record("assistant", name, app, "asked")
-            return "Waiting for the user's approval. The app is not open yet."
-        if name == "create_note":
-            text = str(args.get("text", ""))
-            path = check_note(argument, text)
-            pending.append(approvals.add(name, path, tool_message, text))
-            activity.record("assistant", name, path, "asked")
-            return "Waiting for the user's approval. The note is not saved yet."
-        if name == "find_files":
-            found, complete = find_files(argument)
-            activity.record("assistant", name, argument, "done")
-            lines = found or ["No files found."]
-            if not complete:
-                lines = [*lines, "(search stopped early, there may be more)"]
-            return "\n".join(lines)
-        if name == "list_files":
-            listing = list_files(str(args.get("path", "."))) or "(empty folder)"
-            if len(listing) > MAX_TOOL_CHARS:
-                listing = listing[:MAX_TOOL_CHARS] + "\n(list cut short)"
-            activity.record("assistant", name, argument, "done")
-            return listing
-        if name == "get_date_time":
-            activity.record("assistant", name, argument, "done")
-            return datetime.now().astimezone().strftime("%A, %d %B %Y, %H:%M (UTC%z)")
-        raise ValueError(f"unknown tool: {name}")
+        if tool is None or not tool.for_model:
+            raise ValueError(f"unknown tool: {name}")
+        # Only the main argument is logged. Others may hold private text.
+        argument = str(args.get(tool.main, ""))
+        if tool.risk is not Risk.SAFE:
+            return _request_approval(tool, args, pending, tool_message)
+        result = tool.to_model(tool.run(args))
+        activity.record("assistant", name, argument, "done")
+        return result
     except (OSError, ValueError, RuntimeError) as exc:
         activity.record("assistant", name, argument, "failed", str(exc))
         return f"Error: {exc}"
 
 
+def _request_approval(
+    tool: registry.Tool, args: dict, pending: list[PendingAction], tool_message: dict
+) -> str:
+    """Check the request and leave it for the user to decide. Runs nothing."""
+    item = tool.ask.prepare(args)
+    if tool.ask.once and item.argument.lower() in {
+        p.argument.lower() for p in pending if p.action == tool.name
+    }:
+        return "Already waiting for the user's approval."
+    pending.append(
+        approvals.add(tool.name, item.argument, tool_message, item.content, item.args)
+    )
+    activity.record("assistant", tool.name, item.argument, "asked")
+    return f"Waiting for the user's approval. {tool.ask.waiting}"
+
+
 def _approval_question(pending: list[PendingAction]) -> str:
-    apps = [item.argument for item in pending if item.action == "open_app"]
-    notes = [item.argument for item in pending if item.action == "create_note"]
-    questions = [f"Open {' and '.join(apps)}?"] if apps else []
-    questions += [f"Save this note as {path}?" for path in notes]
+    questions = []
+    for tool in registry.for_model():
+        targets = [item.argument for item in pending if item.action == tool.name]
+        if targets:
+            questions.append(tool.ask.question(targets))
     return "\n".join(questions)
 
 
@@ -329,7 +298,7 @@ def _complete(
     new: list[dict] = [{"role": "user", "content": message}]
 
     def build() -> list[dict]:
-        prompt = SYSTEM_PROMPT + (TOOLS_PROMPT if use_tools else NO_TOOLS_PROMPT)
+        prompt = SYSTEM_PROMPT + (tools_prompt() if use_tools else no_tools_prompt())
         return [
             {"role": "system", "content": prompt},
             *_past_messages(turns, provider, use_tools),
@@ -372,8 +341,9 @@ def _complete(
         })
         waiting = len(pending)
         for call in calls:
-            if call.name in TOOL_STATUS:
-                yield Event("status", TOOL_STATUS[call.name])
+            tool = registry.get(call.name)
+            if tool and tool.for_model and tool.status:
+                yield Event("status", tool.status)
             result = {"role": "tool", "tool_call_id": call.id, "content": ""}
             result["content"] = _run_tool(call.name, call.arguments, pending, result)
             new.append(result)

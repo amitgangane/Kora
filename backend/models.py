@@ -22,7 +22,8 @@ class Approval(BaseModel):
     id: str
     action: str
     argument: str
-    content: str = ""  # text of the note, for create_note
+    content: str = ""  # longer text to show, such as a note
+    yes_label: str = ""  # text for the Yes button
 
 
 class ApprovalDecision(BaseModel):
@@ -31,6 +32,8 @@ class ApprovalDecision(BaseModel):
 
 class ChatResponse(BaseModel):
     reply: str
+    # Friendlier version of reply for the chat window, after an approval.
+    display_reply: str | None = None
     result: Any | None = None
     approvals: list[Approval] = []
     conversation_id: str | None = None
