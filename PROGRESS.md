@@ -33,7 +33,7 @@ _Last updated: 2027-01-02_
 - [x] Set `MODEL=qwen3:4b` in `.env` (`gemma3:4b` can only chat)
 - [x] Add conversation memory
 - [x] Define each tool once, in a registry (change 1 in `DESIGN.md`)
-- [ ] Install the model again with `ollama pull qwen3:4b` (on 2027-01-02 Ollama listed no models), then try a real chat with the registry
+- [x] Try a real chat with the registry
 - [ ] Make the model layer async and cancellable (change 2 in `DESIGN.md`)
 - [ ] Tell the model that text in files and tool results is not an instruction
 - [ ] Decide whether Kora should remember things after a restart
@@ -70,7 +70,8 @@ Newest first.
 - Added `DESIGN.md` with the goal, the rules to keep and the order of work.
 - Split `tools.py` into the `backend/tools/` package and defined each tool once (`55b12fd`). Before this, one tool was spread over four files. The safety checks were moved unchanged.
 - The prompts and tool list sent to the model are identical to before.
-- Result on Windows: 258 tests passed, 1 skipped. Also checked the chat window in a real browser with a stand-in model. Not yet tried with a real model, because Ollama had none installed.
+- Result on Windows: 258 tests passed, 1 skipped. Also checked the chat window in a real browser with a stand-in model.
+- Tried by hand with the real model: telling the time, opening Calculator and saving a note all worked, and all three appeared in Activity.
 
 ### 2027-01-01: Tool calling merged
 
