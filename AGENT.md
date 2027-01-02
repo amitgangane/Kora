@@ -16,7 +16,11 @@ Kora/
 ├── backend/
 │   ├── main.py           — FastAPI app init, loads .env, mounts router
 │   ├── models.py         — Pydantic schemas: ChatRequest, ChatResponse, Approval
-│   ├── agent.py          — LLM client: Ollama, cloud API, or auto fallback; tool calling (OpenAI SDK)
+│   ├── agent.py          — prompts, the tool loop, and the local-to-cloud fallback (async)
+│   ├── llm/              — talking to models
+│   │   ├── base.py       — what every model looks like to Kora, and Kora's own error types
+│   │   ├── providers.py  — reads .env and decides which models to try
+│   │   └── openai_compatible.py — Ollama and cloud APIs; the only file that uses the openai package
 │   ├── static/           — chat window (index.html, app.js, style.css), served at /
 │   ├── memory.py         — recent turns of each conversation (in memory)
 │   ├── activity.py       — log of actions, in logs/activity.jsonl
@@ -43,6 +47,7 @@ Kora/
     ├── test_registry.py  — a new tool needs one definition; unsafe definitions are refused
     ├── test_tools.py     — app allow-list, injection rejection, path confinement
     ├── test_agent.py     — mocked OpenAI client, provider selection, local→cloud fallback, timeouts
+    ├── test_llm.py       — stopping a reply, chats at the same time, provider errors
     ├── test_auth.py      — 401 no key, 403 wrong key, 200 valid key, 500 unconfigured or example key
     └── test_api.py       — all endpoints, all error paths (incl. 502/503/504 LLM errors), auth
 ```
@@ -169,7 +174,7 @@ Requires `X-API-Key` header. Takes `message` and `conversation_id`, and sends th
 | `done` | Always last on success. Same fields as a `/chat` response, with the full reply |
 | `error` | Always last on failure, with `status` and `detail`. The HTTP status is still 200 |
 
-Ignore blank lines. Closing the connection stops the model, and the unfinished exchange is not remembered.
+Ignore blank lines. Closing the connection stops the model at once, even before the first word, and the unfinished exchange is not remembered.
 
 ### POST /approvals/{id}
 Requires `X-API-Key` header. When the LLM wants to open an app or save a note, `/chat` does not do it. It returns an approval:
@@ -314,7 +319,9 @@ Write the function in a module in `backend/tools/`, then call `register(Tool(...
 - **Limited tool loop**: one message uses at most 3 model calls, and the last has no tools, so the model has to answer.
 - **Short conversation memory**: Ollama often gives models only 4096 tokens of context, so `memory.py` keeps the newest 10 turns, up to 4,000 characters in total. Up to 50 conversations are kept. Nothing is written to disk.
 - **The model learns each decision**: after Yes or No, the stored tool result is updated, so the model knows whether the app was really opened.
-- **Stopping a reply must stop the model**: Starlette leaves a streaming generator open after the client disconnects, so `_ReplyStream` in `routes.py` closes it. Otherwise the model keeps working and delays the next message.
+- **Stopping a reply must stop the model**: the agent and model client are async, so a disconnect cancels the request to the model wherever it is. `_ReplyStream` in `routes.py` makes Starlette listen for the disconnect and closes a reply that was cancelled between two lines. Wrap every async generator in `aclosing(...)`, or its cleanup may run late and the model keeps working.
+- **Tools run in a thread**: a slow tool can't hold up other chats. A thread can't be cancelled, so a file search may run on for up to about 5 seconds after Stop, and its result is dropped.
+- **Kora's own errors**: providers raise only `LLMError` and its subclasses, so the rest of the code doesn't depend on any SDK.
 - **Approvals in memory**: simple, and a restart clears them. The server must run as a single process.
 - **Shell commands in Python**: a check is only reliable if nothing re-interprets the input afterwards. To add a command, write a function, register it in `_COMMANDS` in `tools/system.py`, and pass every path through `safe_path`.
 - **One SDK for local and cloud**: Ollama exposes an OpenAI-compatible API, so the `openai` package is the client for both Ollama and the cloud API. Switching between them is only a `.env` change. In `auto` mode, fallback happens only on a connection error or a missing model (404). Other errors, such as a bad prompt, a rate limit or a slow reply, are returned as they are and don't silently switch providers. The Ollama client has retries turned off so the fallback happens quickly.
@@ -328,7 +335,7 @@ Write the function in a module in `backend/tools/`, then call `register(Tool(...
 - [x] Connect `/chat` to AI model using configuration from `.env` (Ollama, gemma3:4b)
 - [x] Restructure project: separate models, agent, routes, and tools
 - [x] Set up GitHub Actions CI pipeline
-- [x] Comprehensive test suite: 259 tests across tools, registry, agent, API, auth, and logs
+- [x] Comprehensive test suite: 277 tests across tools, registry, agent, models, API, auth, and logs
 - [x] Replace unrestricted shell execution with a safe command allow-list
 - [x] Harden `open_app`: reject shell metacharacters, verify apps on Windows
 - [x] Fix error handling: catch `TimeoutExpired`, `PermissionError`, `OSError` in routes
@@ -350,6 +357,7 @@ Write the function in a module in `backend/tools/`, then call `register(Tool(...
 - [x] Add a running log for errors, reply times and refused requests
 - [x] Let the LLM save notes (with approval) and find files by name
 - [x] Define each tool once, in a registry
+- [x] Separate, async model layer; Stop cancels the model at once
 
 ### Remaining
 
