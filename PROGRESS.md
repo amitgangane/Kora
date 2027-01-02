@@ -34,7 +34,8 @@ _Last updated: 2027-01-02_
 - [x] Add conversation memory
 - [x] Define each tool once, in a registry (change 1 in `DESIGN.md`)
 - [x] Try a real chat with the registry
-- [ ] Make the model layer async and cancellable (change 2 in `DESIGN.md`)
+- [x] Make the model layer async and cancellable (change 2 in `DESIGN.md`)
+- [ ] Voice: first measure the speed of speech and language models (change 3 in `DESIGN.md`)
 - [ ] Tell the model that text in files and tool results is not an instruction
 - [ ] Decide whether Kora should remember things after a restart
 - [x] Add an activity log
@@ -50,6 +51,8 @@ Newest first. Commits that only update documentation are not listed. For anythin
 
 | Commit | Date | Branch | What changed |
 |---|---|---|---|
+| `801bf9a` | 2027-01-02 | `feature/async-llm` | Model code moved to `backend/llm/` and made async; Stop cancels the model at once |
+| `3488698` | 2027-01-02 | `main` | Merged pull request #3 into `main` |
 | `55b12fd` | 2027-01-02 | `feature/tool-registry` | Each tool is defined once, in `backend/tools/`; added `DESIGN.md` |
 | `24f06a1` | 2027-01-01 | `main` | Merged pull request #2 into `main` |
 | `2a1b5ab` | 2026-12-30 | `feature/tool-calling` | Save notes, find files by name, and a running log (`logs/kora.log`) |
@@ -64,6 +67,14 @@ Newest first. Commits that only update documentation are not listed. For anythin
 ## Work log
 
 Newest first.
+
+### 2027-01-02: Async model layer
+
+- Merged pull request #3 (`3488698`) and protected `main` on GitHub: changes need a pull request with passing tests.
+- Moved the model code out of `agent.py` into `backend/llm/` and made it async (`801bf9a`).
+- Measured with `qwen3:4b`, three runs each, pressing Stop after 0.4 seconds: the request to the model ended after about 3 seconds before, and 0.4 now.
+- The model's first response to a short message came after 2.3 seconds before, and 0.5 now (see the `localhost` problem below).
+- Result on Windows: 276 tests passed, 1 skipped. Also checked the chat window in a real browser with a stand-in model, including Stop.
 
 ### 2027-01-02: Design document and tool registry
 
@@ -118,6 +129,13 @@ Newest first.
 ## Problems we faced
 
 Newest first.
+
+### Every message lost 2 seconds connecting to Ollama (2027-01-02)
+
+- **What happened:** replies started about 2 seconds sooner after the move to async, which was not expected.
+- **Why:** connecting to `localhost` took 2.2 seconds with the old client, but 0.15 with `127.0.0.1`. Most likely Windows tried the IPv6 address first, where Ollama was not listening. The async client tries the next address sooner, and needs about 0.3 seconds.
+- **Solution:** none needed after the change. Setting `OLLAMA_BASE_URL=http://127.0.0.1:11434` would also save the last 0.3 seconds.
+- **Lesson:** find out why something got faster, not only why it got slower.
 
 ### No logs appeared, although logging was built (2026-12-30)
 
@@ -184,6 +202,7 @@ Newest first.
 
 | Date | Decision | Reason |
 |---|---|---|
+| 2027-01-02 | Test Stop over a real local connection, not only with mocks | Mocks passed while the model kept running (2026-12-30) |
 | 2027-01-02 | A tool's risk level has no default | Forgetting it is an error, so no tool skips approval by accident |
 | 2027-01-02 | List tool modules by hand in `tools/__init__.py` | Shows exactly which tools are active, unlike automatic discovery |
 | 2026-12-30 | Notes can only be added, never changed or overwritten | A mistake by the model cannot destroy anything |

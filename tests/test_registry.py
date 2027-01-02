@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -65,14 +65,15 @@ def _say(args: dict | str, name="paint_lamp") -> tuple[dict, MagicMock]:
     """Send a message. The mocked model calls one tool, then answers "ok"."""
     arguments = args if isinstance(args, str) else json.dumps(args)
     call = SimpleNamespace(id="1", function=SimpleNamespace(name=name, arguments=arguments))
-    create = MagicMock(side_effect=[
+    create = AsyncMock(side_effect=[
         SimpleNamespace(choices=[SimpleNamespace(
             message=SimpleNamespace(content=text, tool_calls=calls)
         )])
         for text, calls in (("", [call]), ("ok", None))
     ])
-    with patch("backend.agent.get_client") as get_client:
+    with patch("backend.llm.openai_compatible.get_client") as get_client:
         get_client.return_value.chat.completions.create = create
+        get_client.return_value.close = AsyncMock()
         body = client.post("/chat", json={"message": "hi"}, headers=HEADERS).json()
     return body, create
 

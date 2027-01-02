@@ -3,12 +3,11 @@
 import importlib
 from unittest.mock import patch
 
-import httpx
 from fastapi.testclient import TestClient
-from openai import APITimeoutError, InternalServerError
 
 import backend.main
-from backend.agent import AgentReply, LLMUnavailableError
+from backend.agent import AgentReply
+from backend.llm import LLMError, LLMTimeoutError, LLMUnavailableError
 from backend.main import app
 
 client = TestClient(app)
@@ -69,8 +68,7 @@ def test_chat_llm_unavailable_returns_503():
 
 
 def test_chat_llm_provider_error_returns_502():
-    request = httpx.Request("POST", "http://test/v1/chat/completions")
-    error = InternalServerError("boom", response=httpx.Response(500, request=request), body=None)
+    error = LLMError("boom")
     with _auth(), patch("backend.routes.agent_chat", side_effect=error):
         response = client.post("/chat", json={"message": "hi"}, headers=HEADERS)
     assert response.status_code == 502
@@ -189,7 +187,7 @@ def test_chat_open_app_failure_is_not_reported_as_success():
 
 
 def test_chat_llm_timeout_returns_504():
-    error = APITimeoutError(request=httpx.Request("POST", "http://test/v1/chat/completions"))
+    error = LLMTimeoutError("Request timed out.")
     with _auth(), patch("backend.routes.agent_chat", side_effect=error):
         response = client.post("/chat", json={"message": "hi"}, headers=HEADERS)
     assert response.status_code == 504

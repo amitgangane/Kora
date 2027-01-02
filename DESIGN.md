@@ -34,8 +34,8 @@ Kora stays one program in one process: no microservices, Docker or database serv
 |---|---|---|
 | `main.py` | App start | **Exists today** |
 | `api/` | Routes, auth, request and response models, voice WebSocket | **Planned**: now `routes.py`, `auth.py` and `models.py`; no WebSocket |
-| `core/` | Async agent loop, prompts, approvals, conversation memory | **Planned**: now `agent.py` (not async), `approvals.py` and `memory.py` |
-| `llm/` | Common interface, OpenAI-compatible adapter, Anthropic adapter | **Planned**: now OpenAI-compatible only, inside `agent.py` |
+| `core/` | Async agent loop, prompts, approvals, conversation memory | **Planned**: now `agent.py` (async), `approvals.py` and `memory.py` |
+| `llm/` | Common interface, OpenAI-compatible adapter, Anthropic adapter | **Partly**: no Anthropic adapter yet |
 | `tools/` | `registry.py`, `apps.py`, `files.py`, `notes.py`, and `system.py` for the time and the built-in commands | **Exists today** |
 | `voice/` | Speech detection, speech-to-text, text-to-speech, session | **Planned** |
 | `storage/` | SQLite: conversations, messages, facts, settings | **Planned**, partly undecided (see below) |
@@ -74,7 +74,7 @@ Each is made only in the change that needs it. Until then, the current rule appl
 - Microphone → speech detection → speech-to-text → any model → sentence splitter → text-to-speech → speaker, over a WebSocket.
 - Speaking over Kora stops playback, queued speech and the model. Kora remembers only what it actually said aloud. Actions that already ran are not undone.
 - Speech-to-text and text-to-speech are replaceable, with local and cloud options.
-- Target: about 1.8 seconds from when the user stops talking to when Kora speaks. This is a goal, not a measurement. `qwen3:4b` with thinking took 7.9 seconds just to start a reply.
+- Target: about 1.8 seconds from when the user stops talking to when Kora speaks. This is a goal, not a measurement. `qwen3:4b` with thinking took 7.9 seconds just to start a reply; about 2 of those were a slow connection, since fixed.
 
 ## Order of work
 
@@ -83,7 +83,7 @@ One branch per change.
 | Change | Status |
 |---|---|
 | 1. Tool registry. Same behaviour | **Exists today** |
-| 2. Async, cancellable model layer, split out of `agent.py`. Same behaviour | **Planned** |
+| 2. Async, cancellable model layer, split out of `agent.py`. Same behaviour | **Exists today** |
 | 3. Voice: push to talk, spoken replies, hands-free, interrupting. Measure the speed of speech and language models before choosing them | **Planned** |
 | 4. Several providers, a model menu, and tools for cloud models | **Planned** |
 | 5. Settings screen and secure key storage | **Planned** |

@@ -3,21 +3,25 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from openai import BadRequestError
 
-from backend import approvals, memory, routes
-from backend.agent import MAX_ROUNDS, chat, stream_chat
+from backend import agent, approvals, memory, routes
+from backend.agent import MAX_ROUNDS, stream_chat
 from backend.main import app
 from backend.memory import Turn
 from backend.models import MessageRequest
 
 client = TestClient(app)
 HEADERS = {"X-API-Key": "test-secret-key"}
+
+
+def chat(*args):
+    return asyncio.run(agent.chat(*args))
 
 
 @pytest.fixture(autouse=True)
@@ -51,11 +55,12 @@ def _answer(content="", *calls):
 @pytest.fixture
 def model():
     """The mocked completions call. Set side_effect to the model's answers."""
-    create = MagicMock()
-    with patch("backend.agent.get_client") as get_client, \
+    create = AsyncMock()
+    with patch("backend.llm.openai_compatible.get_client") as get_client, \
          patch("backend.tools.apps.subprocess.Popen") as popen, \
          patch("backend.tools.apps.shutil.which", return_value="app.exe"):
         get_client.return_value.chat.completions.create = create
+        get_client.return_value.close = create.client_closed = AsyncMock()
         create.popen = popen
         yield create
 
@@ -352,13 +357,14 @@ class _Stream:
         self.closed = False
         self.response = httpx.Response(200, request=httpx.Request("POST", "http://test"))
 
-    def __iter__(self):
+    async def __aiter__(self):
         for item in self.items:
+            await asyncio.sleep(0)  # a real connection also lets other work run
             if isinstance(item, Exception):
                 raise item
             yield item
 
-    def close(self):
+    async def close(self):
         self.closed = True
 
 
@@ -438,9 +444,13 @@ def test_slow_stream_does_not_fall_back_to_cloud(model, monkeypatch):
 def test_stopping_closes_the_model_stream(model):
     stream = _Stream(_chunk("one"), _chunk("two"))
     model.side_effect = [stream]
-    events = stream_chat("hi")
-    assert next(events).text == "one"
-    events.close()
+
+    async def run():
+        events = stream_chat("hi")
+        assert (await anext(events)).text == "one"
+        await events.aclose()
+
+    asyncio.run(run())
     assert stream.closed
 
 

@@ -1,18 +1,21 @@
 """HTTP route definitions."""
 
+import asyncio
 import json
 import time
-from collections.abc import Callable, Generator
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from openai import APIError, APITimeoutError
 
 from backend import activity, approvals, memory
-from backend.agent import AgentReply, LLMUnavailableError, chat as agent_chat, stream_chat
+from backend.agent import AgentReply, chat as agent_chat, stream_chat
 from backend.applog import log
 from backend.auth import require_api_key
+from backend.llm import LLMError, LLMTimeoutError, LLMUnavailableError
 from backend.models import (
     Approval,
     ApprovalDecision,
@@ -71,26 +74,31 @@ def _run_approved(item: approvals.PendingAction) -> tuple[registry.Outcome, Any]
 class _ReplyStream(StreamingResponse):
     """Streams lines, and stops the model as soon as the client disconnects."""
 
-    def __init__(self, lines: Generator[str, None, None]) -> None:
+    def __init__(self, lines: AsyncGenerator[str, None]) -> None:
         super().__init__(
             lines, media_type="application/x-ndjson", headers={"Cache-Control": "no-store"}
         )
         self._lines = lines
 
     async def __call__(self, scope, receive, send) -> None:
+        # From version 2.4, Starlette only notices a disconnect when it sends
+        # something. Below that it listens for one and cancels the reply at
+        # once, even if the model has not written anything yet.
+        scope = {**scope, "asgi": {**scope.get("asgi", {}), "spec_version": "2.3"}}
         try:
             await super().__call__(scope, receive, send)
         finally:
-            # Starlette leaves the generator open after a disconnect, and the
-            # model would keep writing a reply that nobody reads.
-            self._lines.close()
+            # If the reply was cancelled between two lines, it is still open,
+            # and the model would keep writing.
+            with anyio.CancelScope(shield=True):
+                await self._lines.aclose()
 
 
 def _llm_error(exc: Exception) -> tuple[int, str]:
     """HTTP status and message for a failed LLM request."""
     if isinstance(exc, LLMUnavailableError):
         return 503, str(exc)
-    if isinstance(exc, APITimeoutError):
+    if isinstance(exc, LLMTimeoutError):
         return 504, "LLM provider timed out"
     return 502, f"LLM provider error: {exc}"
 
@@ -125,13 +133,13 @@ def _finish(conversation_id: str, answer: AgentReply) -> ChatResponse:
 
 
 @router.post("/chat", response_model=ChatResponse)
-def chat(request: ChatRequest, _key: str = Depends(require_api_key)) -> ChatResponse:
+async def chat(request: ChatRequest, _key: str = Depends(require_api_key)) -> ChatResponse:
     if not request.action:
         conversation_id, turns = memory.history(request.conversation_id)
         started = time.monotonic()
         try:
-            answer = agent_chat(request.message, turns)
-        except (LLMUnavailableError, APIError) as exc:
+            answer = await agent_chat(request.message, turns)
+        except LLMError as exc:
             status, detail = _llm_error(exc)
             _log_reply("failed", started, detail)
             raise HTTPException(status_code=status, detail=detail) from exc
@@ -141,7 +149,7 @@ def chat(request: ChatRequest, _key: str = Depends(require_api_key)) -> ChatResp
     if not request.argument:
         raise HTTPException(status_code=400, detail="argument is required for an action")
 
-    result = _run_direct(request.action, request.argument)
+    result = await asyncio.to_thread(_run_direct, request.action, request.argument)
     return ChatResponse(reply=f"Completed {request.action}", result=result)
 
 
@@ -155,26 +163,27 @@ def chat_stream(
     then one "done" (a ChatResponse) or "error". Blank lines can be ignored.
     """
 
-    def lines() -> Generator[str, None, None]:
+    async def lines() -> AsyncGenerator[str, None]:
         conversation_id, turns = memory.history(request.conversation_id)
         started = time.monotonic()
         try:
-            for item in stream_chat(request.message, turns):
-                if isinstance(item, AgentReply):
-                    _log_reply("finished", started)
-                    done = _finish(conversation_id, item).model_dump()
-                    yield json.dumps({"type": "done", **done}) + "\n"
-                elif item.kind == "thinking":
-                    # Sending something is how a closed connection is noticed.
-                    yield "\n"
-                else:
-                    yield json.dumps({"type": item.kind, "text": item.text}) + "\n"
-        except (LLMUnavailableError, APIError) as exc:
+            async with aclosing(stream_chat(request.message, turns)) as items:
+                async for item in items:
+                    if isinstance(item, AgentReply):
+                        _log_reply("finished", started)
+                        done = _finish(conversation_id, item).model_dump()
+                        yield json.dumps({"type": "done", **done}) + "\n"
+                    elif item.kind == "thinking":
+                        yield "\n"  # shows that the connection is alive
+                    else:
+                        yield json.dumps({"type": item.kind, "text": item.text}) + "\n"
+        except LLMError as exc:
             # The response has already started, so its status is still 200.
             status, detail = _llm_error(exc)
             _log_reply("failed", started, detail)
             yield json.dumps({"type": "error", "status": status, "detail": detail}) + "\n"
-        except GeneratorExit:  # the user pressed Stop or closed the window
+        except (GeneratorExit, asyncio.CancelledError):
+            # The user pressed Stop or closed the window.
             _log_reply("stopped", started)
             raise
 
