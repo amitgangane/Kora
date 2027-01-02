@@ -2,6 +2,7 @@
 
 The running record of how Kora is being built: where it stands, what was done, what went wrong, and why things are the way they are.
 
+- **`DESIGN.md`** describes where Kora is going, and the order of work.
 - **`AGENT.md`** describes how the project works *now*.
 - **`PROGRESS.md`** (this file) records how it *got* here.
 
@@ -9,7 +10,7 @@ The running record of how Kora is being built: where it stands, what was done, w
 
 ## Current status
 
-_Last updated: 2026-12-30_
+_Last updated: 2027-01-02_
 
 | Stage | Goal | Status |
 |---|---|---|
@@ -31,6 +32,10 @@ _Last updated: 2026-12-30_
 - [x] Add a system prompt
 - [x] Set `MODEL=qwen3:4b` in `.env` (`gemma3:4b` can only chat)
 - [x] Add conversation memory
+- [x] Define each tool once, in a registry (change 1 in `DESIGN.md`)
+- [ ] Install the model again with `ollama pull qwen3:4b` (on 2027-01-02 Ollama listed no models), then try a real chat with the registry
+- [ ] Make the model layer async and cancellable (change 2 in `DESIGN.md`)
+- [ ] Tell the model that text in files and tool results is not an instruction
 - [ ] Decide whether Kora should remember things after a restart
 - [x] Add an activity log
 - [x] Add a running log for errors and slow replies
@@ -45,6 +50,8 @@ Newest first. Commits that only update documentation are not listed. For anythin
 
 | Commit | Date | Branch | What changed |
 |---|---|---|---|
+| `55b12fd` | 2027-01-02 | `feature/tool-registry` | Each tool is defined once, in `backend/tools/`; added `DESIGN.md` |
+| `24f06a1` | 2027-01-01 | `main` | Merged pull request #2 into `main` |
 | `2a1b5ab` | 2026-12-30 | `feature/tool-calling` | Save notes, find files by name, and a running log (`logs/kora.log`) |
 | `3a2e9e2` | 2026-12-30 | `feature/tool-calling` | Activity log and Activity button |
 | `242b4a5` | 2026-12-30 | `feature/tool-calling` | Replies appear as they are written, with a Stop button |
@@ -57,6 +64,17 @@ Newest first. Commits that only update documentation are not listed. For anythin
 ## Work log
 
 Newest first.
+
+### 2027-01-02: Design document and tool registry
+
+- Added `DESIGN.md` with the goal, the rules to keep and the order of work.
+- Split `tools.py` into the `backend/tools/` package and defined each tool once (`55b12fd`). Before this, one tool was spread over four files. The safety checks were moved unchanged.
+- The prompts and tool list sent to the model are identical to before.
+- Result on Windows: 258 tests passed, 1 skipped. Also checked the chat window in a real browser with a stand-in model. Not yet tried with a real model, because Ollama had none installed.
+
+### 2027-01-01: Tool calling merged
+
+- Merged pull request #2 (`24f06a1`). CI passed on Ubuntu and Windows.
 
 ### 2026-12-30: Progress log and first real chat
 
@@ -165,6 +183,8 @@ Newest first.
 
 | Date | Decision | Reason |
 |---|---|---|
+| 2027-01-02 | A tool's risk level has no default | Forgetting it is an error, so no tool skips approval by accident |
+| 2027-01-02 | List tool modules by hand in `tools/__init__.py` | Shows exactly which tools are active, unlike automatic discovery |
 | 2026-12-30 | Notes can only be added, never changed or overwritten | A mistake by the model cannot destroy anything |
 | 2026-12-30 | Log actions, but never chat text or file contents | Shows what Kora did without keeping private conversations |
 | 2026-12-30 | Build and test everything with local models, then move to a smarter cloud model | Development stays free and private |
