@@ -1,5 +1,6 @@
 """Tests for the running log, kora.log. The LLM is not called."""
 
+import asyncio
 import logging
 from unittest.mock import patch
 
@@ -11,6 +12,11 @@ from backend.agent import AgentReply, Event, LLMUnavailableError
 from backend.main import app
 
 HEADERS = {"X-API-Key": "test-secret-key"}
+
+
+async def _items(*items):
+    for item in items:
+        yield item
 
 
 @pytest.fixture(autouse=True)
@@ -50,8 +56,8 @@ def test_reply_time_is_logged_without_the_text(mock_chat, client, log_dir):
 
 @patch("backend.routes.stream_chat")
 def test_streamed_reply_is_logged_without_the_text(mock_stream, client, log_dir):
-    mock_stream.return_value = iter(
-        [Event("text", "my private reply"), AgentReply("my private reply", [], None)]
+    mock_stream.return_value = _items(
+        Event("text", "my private reply"), AgentReply("my private reply", [], None)
     )
     assert _say(client, "/chat/stream").status_code == 200
     assert _text(log_dir).count("reply finished after") == 1
@@ -74,12 +80,16 @@ def test_stopped_reply_is_logged(mock_stream, log_dir):
     from backend.models import MessageRequest
     from backend.routes import chat_stream
 
-    mock_stream.return_value = iter([Event("text", "a"), Event("text", "b")])
+    mock_stream.return_value = _items(Event("text", "a"), Event("text", "b"))
+
+    async def run():
+        lines = chat_stream(MessageRequest(message="hi"), "key")._lines
+        await anext(lines)
+        await lines.aclose()
+
     handler = applog.start()
     try:
-        lines = chat_stream(MessageRequest(message="hi"), "key")._lines
-        next(lines)
-        lines.close()
+        asyncio.run(run())
     finally:
         applog.stop(handler)
     assert "reply stopped after" in _text(log_dir)

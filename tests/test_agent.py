@@ -1,12 +1,29 @@
-"""Tests for agent.py — LLM calls are mocked, no Ollama or cloud API needed."""
+"""Tests for agent.py and the llm package — LLM calls are mocked, no Ollama or cloud API needed."""
 
-from unittest.mock import MagicMock, patch
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from openai import APIConnectionError, APITimeoutError, NotFoundError
 
-from backend.agent import LLMUnavailableError, chat, get_client, get_providers
+from backend import agent
+from backend.llm import LLMTimeoutError, LLMUnavailableError, get_providers
+from backend.llm.openai_compatible import get_client
+
+def chat(*args):
+    return asyncio.run(agent.chat(*args))
+
+
+def _fake_client() -> MagicMock:
+    client = MagicMock(close=AsyncMock())
+    client.chat.completions.create = AsyncMock()
+    return client
+
+
+def _patched_client():
+    return patch("backend.llm.openai_compatible.get_client", return_value=_fake_client())
+
 
 _REQUEST = httpx.Request("POST", "http://test/v1/chat/completions")
 
@@ -56,13 +73,13 @@ def _set(monkeypatch, env: dict[str, str]) -> None:
 # --- basic chat (default: ollama) ---
 
 def test_chat_returns_model_response():
-    with patch("backend.agent.get_client") as mock_get:
+    with _patched_client() as mock_get:
         mock_get.return_value.chat.completions.create.return_value = _mock_completion("Hi there!")
         assert chat("hello").reply == "Hi there!"
 
 
 def test_chat_sends_user_message():
-    with patch("backend.agent.get_client") as mock_get:
+    with _patched_client() as mock_get:
         create = mock_get.return_value.chat.completions.create
         create.return_value = _mock_completion("ok")
         chat("what is 2+2")
@@ -72,7 +89,7 @@ def test_chat_sends_user_message():
 
 def test_chat_uses_model_from_env(monkeypatch):
     monkeypatch.setenv("MODEL", "test-model")
-    with patch("backend.agent.get_client") as mock_get:
+    with _patched_client() as mock_get:
         create = mock_get.return_value.chat.completions.create
         create.return_value = _mock_completion("ok")
         chat("hi")
@@ -81,7 +98,7 @@ def test_chat_uses_model_from_env(monkeypatch):
 
 
 def test_chat_none_content_returns_empty_string():
-    with patch("backend.agent.get_client") as mock_get:
+    with _patched_client() as mock_get:
         mock_get.return_value.chat.completions.create.return_value = _mock_completion(None)
         assert chat("hi").reply == ""
 
@@ -147,14 +164,13 @@ def _clients_by_provider(local: Exception | str):
 
     def factory(provider):
         if provider.name not in clients:
-            create = MagicMock()
+            client = _fake_client()
+            create = client.chat.completions.create
             if provider.name == "ollama" and isinstance(local, Exception):
                 create.side_effect = local
             else:
                 text = local if provider.name == "ollama" else "from cloud"
                 create.return_value = _mock_completion(text)
-            client = MagicMock()
-            client.chat.completions.create = create
             clients[provider.name] = client
         return clients[provider.name]
 
@@ -169,7 +185,7 @@ def _clients_by_provider(local: Exception | str):
 def test_auto_falls_back_to_cloud(monkeypatch, error):
     _set(monkeypatch, {"LLM_PROVIDER": "auto", **CLOUD_ENV})
     factory, clients = _clients_by_provider(error)
-    with patch("backend.agent.get_client", side_effect=factory):
+    with patch("backend.llm.openai_compatible.get_client", side_effect=factory):
         assert chat("hi").reply == "from cloud"
 
     assert clients["api"].chat.completions.create.call_args.kwargs["model"] == "cloud-model"
@@ -178,14 +194,14 @@ def test_auto_falls_back_to_cloud(monkeypatch, error):
 def test_auto_prefers_local_when_available(monkeypatch):
     _set(monkeypatch, {"LLM_PROVIDER": "auto", **CLOUD_ENV})
     factory, clients = _clients_by_provider("from local")
-    with patch("backend.agent.get_client", side_effect=factory):
+    with patch("backend.llm.openai_compatible.get_client", side_effect=factory):
         assert chat("hi").reply == "from local"
     assert "api" not in clients
 
 
 def test_all_providers_down_raises(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "ollama")
-    with patch("backend.agent.get_client") as mock_get:
+    with _patched_client() as mock_get:
         mock_get.return_value.chat.completions.create.side_effect = _connection_error()
         with pytest.raises(LLMUnavailableError, match="no LLM provider available"):
             chat("hi")
@@ -197,8 +213,8 @@ def test_slow_local_model_does_not_fall_back(monkeypatch):
     """A slow reply must not send the message to the cloud."""
     _set(monkeypatch, {"LLM_PROVIDER": "auto", **CLOUD_ENV})
     factory, clients = _clients_by_provider(_timeout_error(httpx.ReadTimeout("slow")))
-    with patch("backend.agent.get_client", side_effect=factory):
-        with pytest.raises(APITimeoutError):
+    with patch("backend.llm.openai_compatible.get_client", side_effect=factory):
+        with pytest.raises(LLMTimeoutError):
             chat("hi")
     assert "api" not in clients
 
